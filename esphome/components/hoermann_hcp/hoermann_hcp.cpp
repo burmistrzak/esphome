@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -77,10 +78,13 @@ static bool at_destination(const HoermannHcpCommand &command, DoorState state) {
 static constexpr uint8_t STATUS_COMMAND = 0x03;
 // A second stop this soon after one went out is ignored, so a double press cannot restart the door.
 static constexpr uint32_t STOP_LOCK_MS = 500;
-// The command byte of a payload transfer, in the low byte of the first command register. The controller sends one to
-// teach a value and that frame is NAKed, and the identity exchange later carries its values the same way, so this
-// belongs to both paths and stays outside the identity guard.
-static constexpr uint8_t TRANSFER_COMMAND = 0x04;
+
+// Replaces the ordinary status while a pause is announced: the protocol calls it a pause, not a departure. The
+// accessory is going quiet so the controller does not count the silence as a fault, and names the address it
+// applies to in the third register.
+static constexpr uint16_t RESPONSE_PAUSE = 0x0029;
+// The controller answers the announcement with a payload transfer carrying this sub code and the same address.
+static constexpr uint8_t TRANSFER_SUB_PAUSE_ACK = 0x19;
 
 #ifdef USE_HOERMANN_HCP_IDENTITY
 // A status answer with this code in the low byte of its second register asks the bus controller for a value,
@@ -95,7 +99,6 @@ static constexpr uint32_t IDENTITY_RETRY_MS = 30000;
 // the payload starts at the third.
 static constexpr uint8_t TRANSFER_SUB_SERIAL = 0x0C;
 static constexpr uint8_t TRANSFER_SUB_FIRMWARE = 0x0D;
-static constexpr uint8_t TRANSFER_ACK = 0xFD;
 static constexpr size_t TRANSFER_PAYLOAD_REG = 2;
 // Marks the first half of the serial number in the counter byte, and is not part of the count.
 static constexpr uint8_t COUNTER_FIRST_HALF = 0x80;
@@ -185,6 +188,78 @@ void HoermannHcp::update() {
   }
 }
 
+bool HoermannHcp::announce_pause() {
+  // Re-announcing would restart the hold for no gain, and the pause is already standing.
+  if (this->pausing_) {
+    ESP_LOGD(TAG, "The pause already stands%s",
+             this->pause_confirmed_ ? LOG_STR_LITERAL(", acknowledged") : LOG_STR_LITERAL(""));
+    return false;
+  }
+  const uint32_t now = millis();
+  // Nobody to tell: nothing has ever arrived, or nothing recently enough for anyone to still be listening. A
+  // restart must not pay for that.
+  if (this->last_response_ == 0 || now - this->last_response_ > this->connection_timeout_ms_) {
+    ESP_LOGD(TAG, "No recent request from the bus controller, nothing to announce");
+    return false;
+  }
+  // A command the controller has not fetched yet would otherwise be presented after the restart.
+  this->drop_command_();
+  this->pausing_ = true;
+  this->pause_started_at_ = now;
+  this->pause_confirmed_ = false;
+  this->pause_confirmed_logged_ = false;
+  ESP_LOGI(TAG, "Telling the bus controller this accessory is going quiet");
+  return true;
+}
+
+void HoermannHcp::on_safe_shutdown() {
+  // An update announces the pause as its transfer starts, a restart announces it here, and either way only the
+  // controller's acknowledgement can still be missing when the reset is due.
+  this->announce_pause();
+  if (!this->pausing_) {
+    // Nothing heard from the controller recently, so there is no one to tell and no wait to spend.
+    ESP_LOGD(TAG, "No recent traffic, restarting without a pause");
+    return;
+  }
+  if (this->pause_confirmed_)
+    return;
+  // The answer that announces the pause goes out on the controller's next poll, and the main loop that would
+  // carry it stops here. Run the bus until the controller takes it, so the restart is not a bound accessory that
+  // disappeared without a word.
+  const uint32_t deadline = millis() + this->logout_wait_ms_;
+  while (!this->pause_confirmed_ && millis() < deadline) {
+    this->service_bus_();
+    App.feed_wdt();
+    delay(1);
+  }
+  if (this->pause_confirmed_) {
+    ESP_LOGI(TAG, "Bus controller took the pause, restarting");
+  } else {
+    ESP_LOGW(TAG, "Bus controller did not take the pause, restarting anyway");
+  }
+}
+
+void HoermannHcp::on_shutdown() { this->on_safe_shutdown(); }
+
+void HoermannHcp::service_bus_() {
+  if (this->hub_ != nullptr)
+    this->hub_->loop();
+}
+
+void HoermannHcp::loop() {
+  if (!this->pausing_)
+    return;
+  if (this->pause_confirmed_ && !this->pause_confirmed_logged_) {
+    this->pause_confirmed_logged_ = true;
+    ESP_LOGI(TAG, "Bus controller acknowledged the pause");
+  }
+  // A restart that never comes must not leave the accessory mute for good.
+  if (millis() - this->pause_started_at_ > this->pause_hold_ms_) {
+    ESP_LOGW(TAG, "Bus controller did not fall quiet after the pause, answering normally again");
+    this->pausing_ = false;
+  }
+}
+
 void HoermannHcp::dump_config() {
   ESP_LOGCONFIG(TAG,
                 "Hoermann HCP bridge:\n"
@@ -229,17 +304,25 @@ modbus::ResponseStatus HoermannHcp::on_read_holding_registers(uint16_t start_add
   this->record_response_();
   const bool status_poll = std::exchange(this->status_poll_pending_, false);
 
-#ifdef USE_HOERMANN_HCP_IDENTITY
-  // Acknowledge the transfer taken by the write half of this frame.
+  // Acknowledge the transfer the write half of this frame took, whoever asked for it: the identity exchange and
+  // the pause announcement share this answer, and the pause must work without any text sensor configured.
   if (this->transfer_answer_counter_ != NO_TRANSFER_ANSWER) {
     this->push_transfer_answer_(registers, number_of_registers);
     return {};
   }
-#endif
 
   // The read length identifies which internal block is requested.
   switch (number_of_registers) {
     case 8:
+      if (this->pausing_) {
+        // Controlled shutdown: the pause code stands in place of the state, naming the address it applies to.
+        // The controller stops polling once it has taken this, so no command can ride along with it.
+        registers.push_back(counter);
+        registers.push_back(static_cast<uint16_t>(RESPONSE_PAUSE | command));
+        registers.push_back(this->get_address());
+        push_zeros(registers, 5);
+        break;
+      }
       // Command request: return the internal state, injecting any pending command.
       registers.push_back(counter);
       registers.push_back(static_cast<uint16_t>(0x0001 | command));
@@ -300,6 +383,10 @@ modbus::ResponseStatus HoermannHcp::on_write_registers(uint16_t start_address,
 #ifdef USE_HOERMANN_HCP_IDENTITY
     this->transfer_answer_counter_ = this->take_identity_transfer_(registers);
 #endif
+    // The same block carries the controller's answer to a pause announcement, which has to be acknowledged even
+    // when no identity sensor is configured.
+    if (this->transfer_answer_counter_ == NO_TRANSFER_ANSWER)
+      this->take_pause_transfer_(registers);
     return {};
   }
 
@@ -444,6 +531,7 @@ uint8_t HoermannHcp::take_identity_transfer_(const modbus::RegisterValues &regis
     return NO_TRANSFER_ANSWER;
   // Acknowledged whether kept or not, as Hoermann's own bus accessory does. What was not kept is asked for again.
   const uint8_t answer = counter & ~COUNTER_FIRST_HALF;
+  this->transfer_answer_code_ = TRANSFER_ACK;
   // Only an answer to the request that went out is kept.
   const uint8_t request = sub_code == TRANSFER_SUB_SERIAL ? REQUEST_SERIAL : REQUEST_FIRMWARE;
   if (this->identity_attempts_ == 0 || this->identity_request_() != request)
@@ -490,14 +578,6 @@ uint8_t HoermannHcp::take_identity_transfer_(const modbus::RegisterValues &regis
   return answer;
 }
 
-void HoermannHcp::push_transfer_answer_(modbus::RegisterValues &registers, uint16_t number_of_registers) {
-  const uint16_t answer[] = {encode_uint16(this->transfer_answer_counter_, 0),
-                             encode_uint16(TRANSFER_COMMAND, TRANSFER_ACK)};
-  this->transfer_answer_counter_ = NO_TRANSFER_ANSWER;
-  for (uint16_t i = 0; i < number_of_registers; i++)
-    registers.push_back(i < 2 ? answer[i] : 0x0000);
-}
-
 void HoermannHcp::publish_identity_() {
   // Buffers are cleared once published, so each value goes out once. The serial number is whole once the firmware
   // version is requested.
@@ -537,6 +617,43 @@ void HoermannHcp::publish_identity_() {
   }
 }
 #endif
+
+// Shared by the identity exchange and the pause announcement, so it is compiled in even when no text sensor is
+// configured and the identity exchange does not exist.
+void HoermannHcp::push_transfer_answer_(modbus::RegisterValues &registers, uint16_t number_of_registers) {
+  const uint16_t answer[] = {encode_uint16(this->transfer_answer_counter_, 0),
+                             encode_uint16(TRANSFER_COMMAND, this->transfer_answer_code_)};
+  this->transfer_answer_counter_ = NO_TRANSFER_ANSWER;
+  for (uint16_t i = 0; i < number_of_registers; i++)
+    registers.push_back(i < 2 ? answer[i] : 0x0000);
+}
+
+void HoermannHcp::take_pause_transfer_(const modbus::RegisterValues &registers) {
+  // Only while a pause is out: the command byte alone is too thin a discriminator to start answering transfers in
+  // steady state, where an armed answer would pre-empt the next read of any length.
+  if (!this->pausing_ || registers.size() < 2)
+    return;
+  if (static_cast<uint8_t>(registers[0]) != TRANSFER_COMMAND)
+    return;
+
+  const bool is_pause_ack = static_cast<uint8_t>(registers[1] >> 8) == TRANSFER_SUB_PAUSE_ACK;
+  // Answered either way: leaving a transfer open is worse than refusing one we did not understand.
+  this->transfer_answer_counter_ = static_cast<uint8_t>(registers[0] >> 8);
+  this->transfer_answer_code_ = is_pause_ack ? TRANSFER_ACK : TRANSFER_NAK;
+
+  // The address the controller is answering for sits astride two registers: the low byte of the sub code
+  // register and the high byte of the next.
+  if (!is_pause_ack || registers.size() < 3) {
+    ESP_LOGD(TAG, "Payload transfer 0x%" PRIX8 " while pausing, not the acknowledgement",
+             static_cast<uint8_t>(registers[1] >> 8));
+    return;
+  }
+  const uint16_t named = static_cast<uint16_t>(((registers[1] & 0x00FF) << 8) | (registers[2] >> 8));
+  ESP_LOGD(TAG, "Pause acknowledgement for address 0x%02X, counter 0x%02X", named,
+           static_cast<uint8_t>(registers[0] >> 8));
+  if (named == this->get_address())
+    this->pause_confirmed_ = true;
+}
 
 void HoermannHcp::on_position_reg_(uint16_t value) {
   // Low byte: current position.
@@ -605,6 +722,12 @@ void HoermannHcp::on_light_reg_(uint16_t value) {
 }
 
 bool HoermannHcp::queue_command_(const HoermannHcpCommand &command) {
+  // A command taken now could only be presented after the restart, to a door that has moved on.
+  if (this->pausing_) {
+    ESP_LOGW(TAG, "Cannot fetch '%s' command while the bus controller is being told this accessory is going quiet",
+             command.name);
+    return false;
+  }
   if (!this->valid_) {
     // Queueing now would fire the command whenever the controller comes back, which may be much later.
     ESP_LOGW(TAG, "Not connected to the bus controller, dropping '%s' command", command.name);
@@ -640,6 +763,10 @@ bool HoermannHcp::impulse_door() { return this->command_door_(COMMAND_IMPULSE); 
 bool HoermannHcp::vent_door() { return this->command_door_(COMMAND_VENT); }
 bool HoermannHcp::half_open_door() { return this->command_door_(COMMAND_HALF_OPEN); }
 bool HoermannHcp::stop_door() {
+  if (this->pausing_) {
+    ESP_LOGW(TAG, "Cannot fetch 'stop' command while the bus controller is being told this accessory is going quiet");
+    return false;
+  }
   this->clear_target_();
   // A stop outranks whatever is still waiting, so a door at rest does not start after the user pressed stop.
   if (this->next_command_ != nullptr && this->next_command_ != &COMMAND_STOP) {

@@ -1,3 +1,4 @@
+from esphome import automation
 import esphome.codegen as cg
 from esphome.components import modbus
 import esphome.config_validation as cv
@@ -27,8 +28,20 @@ FINAL_VALIDATE_SCHEMA = modbus.final_validate_modbus_device(
     "hoermann_hcp", role="server"
 )
 
+# Tell the bus controller this accessory is going quiet, so a restart does not look like a fault. An update needs it
+# from `ota: on_begin`: the flash writes begin before teardown runs, and the answers they cost are part of the run of
+# rejected answers that retires a channel.
+automation.register_apply_action(
+    "hoermann_hcp.announce_pause",
+    automation.maybe_simple_id({cv.GenerateID(): cv.use_id(HoermannHcp)}),
+    automation.ApplyCall("announce_pause()"),
+)
+
 
 async def to_code(config: ConfigType) -> None:
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     await modbus.register_modbus_server_device(var, config)
+    # The shutdown wait drives the bus itself, since the main loop stops before the answer would go out.
+    hub = await cg.get_variable(config[modbus.CONF_MODBUS_ID])
+    cg.add(var.set_hub(hub))
