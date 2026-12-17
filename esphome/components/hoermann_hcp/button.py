@@ -8,12 +8,14 @@ from . import CONF_HOERMANN_HCP_ID, HoermannHcp
 DEPENDENCIES = ["hoermann_hcp"]
 
 CONF_HALF_OPEN = "half_open"
+CONF_LOGOUT = "logout"
 CONF_VENT = "vent"
 
 ICON_GARAGE_OPEN_VARIANT = "mdi:garage-open-variant"
+ICON_LOGOUT = "mdi:logout-variant"
 
 
-BUTTON_KEYS = (CONF_VENT, CONF_HALF_OPEN)
+BUTTON_KEYS = (CONF_VENT, CONF_HALF_OPEN, CONF_LOGOUT)
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
@@ -25,6 +27,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_HALF_OPEN): button.button_schema(
                 button.ApplyButton, icon=ICON_GARAGE_OPEN_VARIANT
             ),
+            cv.Optional(CONF_LOGOUT): button.button_schema(
+                button.ApplyButton, icon=ICON_LOGOUT
+            ),
         }
     ),
     cv.has_at_least_one_key(*BUTTON_KEYS),
@@ -35,3 +40,4 @@ async def to_code(config: ConfigType) -> None:
     buttons = button.sub_buttons(config, parent=config[CONF_HOERMANN_HCP_ID])
     await buttons(CONF_VENT, None, apply="vent_door()")
     await buttons(CONF_HALF_OPEN, None, apply="half_open_door()")
+    await buttons(CONF_LOGOUT, None, apply="announce_pause()")

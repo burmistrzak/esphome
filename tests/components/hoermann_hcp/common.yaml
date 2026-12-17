@@ -2,6 +2,15 @@ hoermann_hcp:
   id: hoermann_hcp_hub
   modbus_id: modbus_server_bus
 
+# An update writes flash before teardown runs, so an accessory has to say it is going quiet when the transfer
+# starts (bound to `ota: on_begin` in real use). Exercised here from a core trigger, which needs no extra
+# component, so the action's code generation is compiled.
+interval:
+  - interval: 60s
+    then:
+      - hoermann_hcp.announce_pause:
+          id: hoermann_hcp_hub
+
 cover:
   - platform: hoermann_hcp
     name: Garage Door
@@ -20,6 +29,8 @@ button:
       name: Garage Vent
     half_open:
       name: Garage Half Open
+    logout:
+      name: Garage Log Out
 
 light:
   - platform: hoermann_hcp
