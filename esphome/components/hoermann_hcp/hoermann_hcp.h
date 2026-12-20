@@ -39,6 +39,8 @@ static constexpr uint8_t TRANSFER_NAK = 0xFE;
 // How long a restart waits for the controller to take the pause announcement. The protocol's reference allows
 // about three seconds between the acknowledgement and the reset it precedes.
 static constexpr uint32_t PAUSE_WAIT_MS = 3500;
+// Scheduler id of the timer that ends the pause when no restart follows it.
+static constexpr uint32_t PAUSE_LAPSE_ID = 0;
 
 #ifdef USE_HOERMANN_HCP_IDENTITY
 // Payload registers of each value, two bytes each.
@@ -79,7 +81,6 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
  public:
   void update() override;
   void dump_config() override;
-  void loop() override;
   /** Announces the pause and waits for the controller to take it, so every restart path logs out first.
    *
    * Deliberate restarts (the restart button, a restart action, an update) all run this before the reset. The
@@ -150,6 +151,8 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
 
  protected:
   void record_response_();
+  // Lifts the pause together with the timer that would end it, so nothing fires for a pause that no longer stands.
+  void clear_pause_();
   bool command_door_(const HoermannHcpCommand &command);
   // Returns false when the bus controller has not fetched the previous command yet.
   bool queue_command_(const HoermannHcpCommand &command);
@@ -254,13 +257,11 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
   // Counter and code of a transfer the read half still owes an answer to, whoever asked for it.
   uint8_t transfer_answer_counter_{NO_TRANSFER_ANSWER};
   uint8_t transfer_answer_code_{TRANSFER_ACK};
-  // The announcement that this accessory is going quiet, and when it began.
-  uint32_t pause_started_at_{0};
+  // The announcement that this accessory is going quiet.
   bool pausing_{false};
   bool pause_confirmed_{false};
-  bool pause_confirmed_logged_{false};
   // How long the pause stands before normal answering resumes, so a restart that never comes cannot leave the
-  // accessory mute for good. Covers an update transfer and then some.
+  // accessory mute for good. Covers an update transfer and then some, and runs as PAUSE_LAPSE_ID's timer.
   uint32_t pause_hold_ms_{600000};
   // How long a restart waits for the controller to take the pause. The protocol's reference allows ~3 s.
   uint32_t pause_wait_ms_{PAUSE_WAIT_MS};

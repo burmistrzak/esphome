@@ -205,9 +205,13 @@ bool HoermannHcp::announce_pause() {
   // A command the controller has not fetched yet would otherwise be presented after the restart.
   this->drop_command_();
   this->pausing_ = true;
-  this->pause_started_at_ = now;
   this->pause_confirmed_ = false;
-  this->pause_confirmed_logged_ = false;
+  // A restart that never follows must not leave the accessory mute for good. A timer rather than a deadline compared
+  // in loop(): nothing then runs on every pass for ten minutes to notice it.
+  this->set_timeout(PAUSE_LAPSE_ID, this->pause_hold_ms_, [this]() {
+    ESP_LOGW(TAG, "Bus controller did not fall quiet after the pause, answering normally again");
+    this->clear_pause_();
+  });
   ESP_LOGI(TAG, "Telling the bus controller this accessory is going quiet");
   return true;
 }
@@ -246,19 +250,10 @@ void HoermannHcp::service_bus_() {
     this->hub_->loop();
 }
 
-void HoermannHcp::loop() {
-  if (!this->pausing_)
-    return;
-  if (this->pause_confirmed_ && !this->pause_confirmed_logged_) {
-    this->pause_confirmed_logged_ = true;
-    ESP_LOGI(TAG, "Bus controller acknowledged the pause");
-  }
-  // A restart that never comes must not leave the accessory mute for good.
-  // The stamp is a millis() one; the loop clock is that same time at this pass's start, off by less than a pass.
-  if (App.get_loop_component_start_time() - this->pause_started_at_ > this->pause_hold_ms_) {
-    ESP_LOGW(TAG, "Bus controller did not fall quiet after the pause, answering normally again");
-    this->pausing_ = false;
-  }
+void HoermannHcp::clear_pause_() {
+  this->pausing_ = false;
+  this->pause_confirmed_ = false;
+  this->cancel_timeout(PAUSE_LAPSE_ID);
 }
 
 void HoermannHcp::dump_config() {
@@ -653,8 +648,14 @@ void HoermannHcp::take_pause_transfer_(const modbus::RegisterValues &registers) 
   const uint16_t named = static_cast<uint16_t>(((registers[1] & 0x00FF) << 8) | (registers[2] >> 8));
   ESP_LOGD(TAG, "Pause acknowledgement for address 0x%02X, counter 0x%02X", named,
            static_cast<uint8_t>(registers[0] >> 8));
-  if (named == this->get_address())
-    this->pause_confirmed_ = true;
+  if (named != this->get_address())
+    return;
+  // The controller re-delivers the acknowledgement on every poll of the released cycle, so this is logged on the
+  // transition rather than once per delivery.
+  if (!this->pause_confirmed_) {
+    ESP_LOGI(TAG, "Bus controller acknowledged the pause");
+  }
+  this->pause_confirmed_ = true;
 }
 
 void HoermannHcp::on_position_reg_(uint16_t value) {

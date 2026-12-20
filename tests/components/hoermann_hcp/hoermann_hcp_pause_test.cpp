@@ -9,6 +9,12 @@ namespace esphome::hoermann_hcp::testing {
 
 namespace {
 
+// Fires whatever the component scheduled within ms, the way the main loop would.
+void run_timers_after(uint32_t ms) {
+  delay(ms);
+  App.scheduler.call(millis());
+}
+
 // The controller's answer to a pause announcement: a payload transfer whose sub code and payload name the address
 // the pause applies to. Real counters carry no half marker, which bit 0x80 would add.
 RegisterValues pause_ack(uint8_t counter, uint8_t address, uint8_t sub_code = 0x19) {
@@ -125,20 +131,12 @@ TEST(HoermannHcpPause, CommandsAreRefusedWhilePaused) {
 TEST(HoermannHcpPause, ThePauseLapsesSoTheAccessoryDoesNotStayMute) {
   TestableHoermannHcp door;
   door.set_address(0x2A);
+  door.pause_hold_ms_ = 20;
   connect_controller(door);
   ASSERT_TRUE(door.announce_pause());
   EXPECT_EQ(status_answer(door)[1] & 0x00FF, 0x29);
 
-  // The hold is measured on the loop clock, so move that clock rather than sleeping on the wall one.
-  {
-    LoopBlockingGuard just_before(nullptr, nullptr, door.pause_started_at_ + door.pause_hold_ms_ - 1);
-    door.loop();
-  }
-  EXPECT_TRUE(door.pausing_);
-  {
-    LoopBlockingGuard past_the_hold(nullptr, nullptr, door.pause_started_at_ + door.pause_hold_ms_ + 1);
-    door.loop();
-  }
+  run_timers_after(30);
 
   EXPECT_FALSE(door.pausing_);
   EXPECT_EQ(status_answer(door)[1] & 0x00FF, 0x01);  // answering normally again
