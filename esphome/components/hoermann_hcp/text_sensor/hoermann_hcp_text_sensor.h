@@ -6,7 +6,7 @@
 
 namespace esphome::hoermann_hcp {
 
-class HoermannHcpDoorStateTextSensor : public text_sensor::TextSensor, public Component {
+class HoermannHcpDoorStateTextSensor final : public text_sensor::TextSensor, public Component {
  public:
   explicit HoermannHcpDoorStateTextSensor(HoermannHcp *parent) : parent_(parent) {}
 

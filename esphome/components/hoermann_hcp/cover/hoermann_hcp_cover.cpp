@@ -17,7 +17,7 @@ cover::CoverTraits HoermannHcpCover::get_traits() {
 void HoermannHcpCover::setup() {
   // Nothing is published before the bus controller is heard from, and the untouched position reads as fully
   // open, so flag the entity until the first contact clears it again.
-  this->status_set_warning("waiting for the bus controller");
+  this->status_set_warning(LOG_STR("waiting for the bus controller"));
   this->parent_->add_on_state_callback([this]() { this->update_from_state_(); });
 }
 

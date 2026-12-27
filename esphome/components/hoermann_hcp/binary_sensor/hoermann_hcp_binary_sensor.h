@@ -6,7 +6,7 @@
 
 namespace esphome::hoermann_hcp {
 
-class HoermannHcpConnectedBinarySensor : public binary_sensor::BinarySensor, public Component {
+class HoermannHcpConnectedBinarySensor final : public binary_sensor::BinarySensor, public Component {
  public:
   explicit HoermannHcpConnectedBinarySensor(HoermannHcp *parent) : parent_(parent) {}
 

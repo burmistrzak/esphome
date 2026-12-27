@@ -2,6 +2,7 @@
 
 #include "esphome/components/light/light_output.h"
 #include "esphome/core/component.h"
+#include "esphome/core/optional.h"
 #include "../hoermann_hcp.h"
 
 namespace esphome::hoermann_hcp {
