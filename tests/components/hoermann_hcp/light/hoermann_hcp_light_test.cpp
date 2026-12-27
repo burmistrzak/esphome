@@ -1,8 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <chrono>
-#include <thread>
-
+#include "esphome/core/hal.h"
 #include "esphome/components/hoermann_hcp/light/hoermann_hcp_light.h"
 
 #include "../common.h"
@@ -131,7 +129,7 @@ TEST(HoermannHcpLightTest, FetchStartsTheWaitForTheLamp) {
   ASSERT_TRUE(door.set_light(true));
   EXPECT_FALSE(door.light_command_sent_);
   const uint32_t requested_at = door.light_since_;
-  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  delay(2);
 
   poll_command(door);
   EXPECT_TRUE(door.light_command_sent_);
@@ -255,7 +253,7 @@ TEST(HoermannHcpLightTest, WatchdogGivesUpOnAnUnreportedCommand) {
   ASSERT_TRUE(door.set_light(true));
   EXPECT_EQ(poll_command(door).first, LIGHT_ON);
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   // The broadcast keeps the connection alive.
   door.on_write_registers(BROADCAST_REG, lamp_broadcast(0x0000));
   door.update();
@@ -310,10 +308,10 @@ TEST(HoermannHcpLightTest, SendingAgainRestartsTheDeadline) {
   door.on_write_registers(BROADCAST_REG, lamp_broadcast(0x0000));
   ASSERT_TRUE(door.set_light(true));
   EXPECT_EQ(poll_command(door).first, LIGHT_ON);
-  std::this_thread::sleep_for(std::chrono::milliseconds(450));
+  delay(450);
   ASSERT_TRUE(door.set_light(false));
   door.on_write_registers(BROADCAST_REG, lamp_broadcast(0x0010));  // the first command lands
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  delay(100);
   connect_controller(door);
   door.update();
   EXPECT_EQ(poll_command(door).first, LIGHT_OFF);
@@ -328,13 +326,13 @@ TEST(HoermannHcpLightTest, LampCommandHeldForTheDoorIsNotGivenUp) {
   ASSERT_TRUE(door.set_light(true));
   ASSERT_TRUE(door.close_door());
   EXPECT_EQ(poll_command(door).first, 0x0120);  // COMMAND_CLOSE
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   connect_controller(door);
   door.update();
   EXPECT_TRUE(door.light_requested_);
   door.on_write_registers(BROADCAST_REG, make_registers({0x0000, 0x0064, 0x0200, 0x0000, 0x0000, 0x0000, 0x0000}));
   EXPECT_EQ(poll_command(door).first, 0x0000);
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   connect_controller(door);
   door.update();
   EXPECT_TRUE(door.light_requested_);
@@ -402,7 +400,7 @@ TEST(HoermannHcpLightTest, LampCommandDoesNotExtendTheTargetWatchdog) {
   ASSERT_TRUE(door.set_position(0.5f));
   consume_command(door);
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   // The door never started, so the start window closes along with the target.
   consume_command(door);
   door.update();
@@ -431,7 +429,7 @@ TEST(HoermannHcpLightTest, HeldLampKeepsTheCoverTarget) {
 
   ASSERT_TRUE(door.set_light(true));
   EXPECT_EQ(poll_command(door).first, 0x0000);
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   door.on_write_registers(BROADCAST_REG, door_broadcast(0x0050, 0x0100));
   door.update();
   ASSERT_TRUE(door.light_requested_);
@@ -455,7 +453,7 @@ TEST(HoermannHcpLightTest, ConnectionLossClearsTheTargetAndTheLampRequest) {
   door.on_write_registers(BROADCAST_REG, door_broadcast(0x003E, 0x0100));
   ASSERT_TRUE(door.set_light(true));
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   loop_at(door, millis());
   ASSERT_FALSE(door.is_valid());
   EXPECT_FALSE(door.light_requested_);
@@ -569,7 +567,7 @@ TEST(HoermannHcpLightPlatformTest, UnfetchedRequestIsDroppedAndNeverSent) {
   EXPECT_TRUE(fixture.entity_on());
 
   // Broadcasts keep the connection up, but nothing polls.
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   fixture.report_lamp(false);
   ASSERT_TRUE(fixture.door.is_valid());
 
@@ -604,7 +602,7 @@ TEST(HoermannHcpLightPlatformTest, RequestLostWithTheConnectionReturnsTheEntityT
   fixture.command(true);
   ASSERT_TRUE(fixture.door.light_requested_);
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   fixture.pump();  // the connection times out and the request goes with it
   ASSERT_FALSE(fixture.door.is_valid());
 
@@ -623,7 +621,7 @@ TEST(HoermannHcpLightPlatformTest, LampIsNotTrustedAcrossAConnectionLoss) {
   fixture.report_lamp(true);
   ASSERT_TRUE(fixture.entity_on());
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   fixture.pump();
   ASSERT_FALSE(fixture.door.is_valid());
 
@@ -755,7 +753,7 @@ TEST(HoermannHcpLightPlatformTest, RefusalWithoutARequestStillFollowsTheLamp) {
   fixture.door.connection_timeout_ms_ = 20;
   fixture.bring_up();
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   fixture.pump();
   ASSERT_FALSE(fixture.door.is_valid());
 
@@ -780,7 +778,7 @@ TEST(HoermannHcpLightPlatformTest, CommandTheDoorIgnoresStopsBeingWaitedFor) {
   ASSERT_TRUE(fixture.door.light_command_sent_);
   EXPECT_TRUE(fixture.entity_on());
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   fixture.report_lamp(false);  // the lamp is still off, and keeps saying so
   EXPECT_FALSE(fixture.entity_on());
 }
@@ -819,7 +817,7 @@ TEST(HoermannHcpLightPlatformTest, ChangingTheRequestKeepsTheWatchdogArmed) {
   ASSERT_EQ(fixture.door.light_since_, sent_at);
 
   // The door still says nothing about the lamp, so the wait has to time out on its own.
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  delay(30);
   fixture.report_lamp(false);
   EXPECT_FALSE(fixture.door.light_requested_);
   EXPECT_FALSE(fixture.entity_on());
@@ -834,7 +832,7 @@ TEST(HoermannHcpLightPlatformTest, AskingAgainKeepsTheFetchDeadline) {
   fixture.command(true);
   ASSERT_TRUE(fixture.door.light_requested_);
   const uint32_t requested_at = fixture.door.light_since_;
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  delay(5);
   ASSERT_TRUE(fixture.door.set_light(true));
   EXPECT_EQ(fixture.door.light_since_, requested_at);
 }

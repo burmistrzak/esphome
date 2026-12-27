@@ -4,7 +4,7 @@ from esphome import automation
 import esphome.codegen as cg
 from esphome.components import modbus, ota
 import esphome.config_validation as cv
-from esphome.const import CONF_ADDRESS, CONF_ID
+from esphome.const import CONF_ADDRESS
 from esphome.types import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
@@ -131,8 +131,7 @@ automation.register_apply_action(
 
 
 async def to_code(config: ConfigType) -> None:
-    var = cg.new_Pvariable(config[CONF_ID])
-    await cg.register_component(var, config)
+    var = await cg.new_component(config)
     await modbus.register_modbus_server_device(var, config)
     # The shutdown wait drives the bus itself, since the main loop stops before the answer would go out.
     hub = await cg.get_variable(config[modbus.CONF_MODBUS_ID])
