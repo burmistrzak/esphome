@@ -80,6 +80,7 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
 
  public:
   void update() override;
+  void loop() override;
   void dump_config() override;
   /** Announces the pause and waits for the controller to take it, so every restart path logs out first.
    *

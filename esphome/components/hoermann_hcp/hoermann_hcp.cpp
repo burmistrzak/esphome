@@ -137,11 +137,15 @@ static void log_identity_value(text_sensor::TextSensor *sensor) {
 }
 #endif
 
-void HoermannHcp::update() {
-  const uint32_t now = millis();
-  // Time out the connection flag if the bus controller stopped polling.
+void HoermannHcp::loop() {
+  const uint32_t now = App.get_loop_component_start_time();
+  // Runs after the hub services pending frames, so the timeout sees them.
   if (this->valid_ && now - this->last_response_ > this->connection_timeout_ms_)
     this->set_valid_(false);
+}
+
+void HoermannHcp::update() {
+  const uint32_t now = millis();
   // Status broadcasts alone keep the connection alive, so a command the controller never fetches would
   // otherwise block every later one for as long as it keeps broadcasting.
   // A stop held for a door that has not reported its start yet is timed by the start window instead.
@@ -830,7 +834,8 @@ void HoermannHcp::set_valid_(bool valid) {
     ESP_LOGI(TAG, "Bus controller connected");
     return;
   }
-  ESP_LOGW(TAG, "Bus controller connection lost (no request for %" PRIu32 "ms)", millis() - this->last_response_);
+  ESP_LOGW(TAG, "Bus controller connection lost (no request for %" PRIu32 "ms)",
+           App.get_loop_component_start_time() - this->last_response_);
   // Drop what the controller never fetched, so it neither blocks later commands nor fires on reconnect.
   this->drop_command_();
   this->starting_ = false;

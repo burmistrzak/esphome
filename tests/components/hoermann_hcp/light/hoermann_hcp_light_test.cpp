@@ -71,6 +71,7 @@ struct LightFixture {
 
   // Runs the hub's notification pass and lets the resulting publishes settle.
   void pump() {
+    loop_at(this->door, millis());
     this->door.update();
     this->settle();
   }
@@ -455,7 +456,7 @@ TEST(HoermannHcpLightTest, ConnectionLossClearsTheTargetAndTheLampRequest) {
   ASSERT_TRUE(door.set_light(true));
 
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
-  door.update();
+  loop_at(door, millis());
   ASSERT_FALSE(door.is_valid());
   EXPECT_FALSE(door.light_requested_);
 

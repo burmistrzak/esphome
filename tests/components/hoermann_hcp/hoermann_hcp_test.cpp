@@ -350,7 +350,7 @@ TEST(HoermannHcpReadWrite, StopWhileDisconnectedIsNotQueued) {
   connect_controller(door);
   door.on_write_registers(BROADCAST_REG, make_registers({0x0000, 0x003C, 0x0100}));
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
-  door.update();
+  loop_at(door, millis());
   ASSERT_FALSE(door.is_valid());
   ASSERT_EQ(door.get_door_state(), DoorState::OPENING);  // the stale report the stop would be judged by
   EXPECT_FALSE(door.stop_door());
@@ -503,7 +503,7 @@ TEST(HoermannHcpReadWrite, ConnectionLossDropsThePendingCommand) {
   EXPECT_EQ(poll_command(door).first, 0x0120);
 }
 
-// The connection is dropped by update() once the controller stops polling, which is what releases a
+// The connection is dropped by loop() once the controller stops polling, which is what releases a
 // command it never fetched in the field.
 TEST(HoermannHcpReadWrite, PollingTimeoutDropsTheConnection) {
   TestableHoermannHcp door;
@@ -519,10 +519,36 @@ TEST(HoermannHcpReadWrite, PollingTimeoutDropsTheConnection) {
   // Shrink the window so the expiry needs only a short sleep; overshooting it only makes it surer.
   door.connection_timeout_ms_ = 20;
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
-  door.update();
+  loop_at(door, millis());
   EXPECT_FALSE(door.is_valid());
   // The pending command went with the connection instead of firing on the reconnecting poll.
   EXPECT_EQ(poll_command(door).first, 0x0000);
+}
+
+// The timeout decision belongs after the hub has serviced pending bus frames, not in the earlier polling phase.
+TEST(HoermannHcpReadWrite, ConnectionTimeoutRunsAfterBusService) {
+  TestableHoermannHcp door;
+  door.connection_timeout_ms_ = 2000;
+  const uint32_t start = millis();
+  connect_controller(door);
+  door.last_response_ = start - 3000;
+
+  {
+    LoopBlockingGuard clock{nullptr, nullptr, start};
+    door.update();
+    EXPECT_TRUE(door.is_valid());
+
+    // The hub delivers a pending broadcast before this component's loop() runs.
+    door.on_write_registers(BROADCAST_REG, make_registers({0x0000, 0x0064, 0x0000}));
+    door.loop();
+    EXPECT_TRUE(door.is_valid());
+  }
+
+  {
+    LoopBlockingGuard clock{nullptr, nullptr, start + 3000};
+    door.loop();
+    EXPECT_FALSE(door.is_valid());
+  }
 }
 
 // Status broadcasts alone keep the connection alive, so a command the controller never fetches has to

@@ -2,6 +2,7 @@
 #include <initializer_list>
 #include <utility>
 #include <gtest/gtest.h>
+#include "esphome/core/application.h"
 #include "esphome/components/hoermann_hcp/hoermann_hcp.h"
 
 namespace esphome::hoermann_hcp::testing {
@@ -55,10 +56,17 @@ inline std::pair<uint16_t, uint16_t> poll_command(HoermannHcp &door) {
 // Lets the controller fetch the queued command, leaving the slot free.
 inline void consume_command(HoermannHcp &door) { poll_command(door); }
 
+// Runs the component's loop() with the loop clock published for the timeout check.
+inline void loop_at(HoermannHcp &door, uint32_t now) {
+  LoopBlockingGuard clock{nullptr, nullptr, now};
+  door.loop();
+}
+
 // Exposes the internal timings and the connection bookkeeping, so no test has to wait out a real delay.
 class TestableHoermannHcp : public HoermannHcp {
  public:
   using HoermannHcp::connection_timeout_ms_;
+  using HoermannHcp::last_response_;
   using HoermannHcp::start_window_ms_;
 #ifdef USE_HOERMANN_HCP_IDENTITY
   using HoermannHcp::identity_asked_at_;
