@@ -12,6 +12,9 @@
 #ifdef USE_HOERMANN_HCP_IDENTITY
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
+#ifdef USE_OTA_STATE_LISTENER
+#include "esphome/components/ota/ota_backend.h"
+#endif
 
 namespace esphome::hoermann_hcp {
 
@@ -68,7 +71,11 @@ struct HoermannHcpCommand {
   uint16_t value_2{0x0000};
 };
 
-class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
+class HoermannHcp : public PollingComponent,
+#ifdef USE_OTA_STATE_LISTENER
+                    public ota::OTAGlobalStateListener,
+#endif
+                    public modbus::ModbusServerDevice {
 #ifdef USE_BINARY_SENSOR
   SUB_BINARY_SENSOR(actuator_error)
 #endif
@@ -79,6 +86,10 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
 #endif
 
  public:
+#ifdef USE_OTA_STATE_LISTENER
+  // Registers the OTA state listener, so an update announces the pause before its flash writes begin.
+  void setup() override;
+#endif
   void update() override;
   void loop() override;
   void dump_config() override;
@@ -93,6 +104,10 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
    */
   void on_safe_shutdown() override;
   void on_shutdown() override;
+#ifdef USE_OTA_STATE_LISTENER
+  /// Announces the pause when an update starts, before its flash writes begin.
+  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *component) override;
+#endif
   /// The bus this device answers on, so the shutdown wait can keep it running.
   void set_hub(modbus::ModbusServerHub *hub) { this->hub_ = hub; }
 

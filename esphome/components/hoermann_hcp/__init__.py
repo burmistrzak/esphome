@@ -2,7 +2,7 @@ import logging
 
 from esphome import automation
 import esphome.codegen as cg
-from esphome.components import modbus
+from esphome.components import modbus, ota
 import esphome.config_validation as cv
 from esphome.const import CONF_ADDRESS, CONF_ID
 from esphome.types import ConfigType
@@ -121,9 +121,8 @@ FINAL_VALIDATE_SCHEMA = modbus.final_validate_modbus_device(
     "hoermann_hcp", role="server"
 )
 
-# Tell the bus controller this accessory is going quiet, so a restart does not look like a fault. An update needs it
-# from `ota: on_begin`: the flash writes begin before teardown runs, and the answers they cost are part of the run of
-# rejected answers that retires a channel.
+# Tell the bus controller this accessory is going quiet, so a restart does not look like a fault. Restarts announce
+# from the shutdown hook; updates announce from the OTA state listener registered in to_code below.
 automation.register_apply_action(
     "hoermann_hcp.announce_pause",
     automation.maybe_simple_id({cv.GenerateID(): cv.use_id(HoermannHcp)}),
@@ -138,3 +137,5 @@ async def to_code(config: ConfigType) -> None:
     # The shutdown wait drives the bus itself, since the main loop stops before the answer would go out.
     hub = await cg.get_variable(config[modbus.CONF_MODBUS_ID])
     cg.add(var.set_hub(hub))
+    # Reserve one listener slot per instance; without `ota:` no listener code is compiled in.
+    ota.request_ota_global_state_listener()

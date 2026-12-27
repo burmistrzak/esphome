@@ -12,6 +12,9 @@ namespace esphome::hoermann_hcp {
 
 ESPHOME_LOG_TAG(TAG, "hoermann_hcp");
 
+// Command gating and expiry, queue refusal, and broadcast staleness are deliberate: they keep one-shot user
+// commands from firing late or against stale state.
+
 // Hoermann HCP holding-register blocks.
 static constexpr uint16_t COMMAND_REG = 0x9C41;    // Commands written by the bus controller
 static constexpr uint16_t STATE_REG = 0x9CB9;      // Internal state read back by the bus controller
@@ -133,6 +136,27 @@ static void log_identity_value(text_sensor::TextSensor *sensor) {
   if (sensor != nullptr) {
     ESP_LOGCONFIG(TAG, "    Value: %s",
                   sensor->has_state() ? sensor->get_state().c_str() : LOG_STR_LITERAL("not received"));
+  }
+}
+#endif
+
+#ifdef USE_OTA_STATE_LISTENER
+void HoermannHcp::setup() {
+  // An update writes flash before teardown runs, so the pause has to be announced from the transfer's own start.
+  ota::get_global_ota_callback()->add_global_state_listener(this);
+}
+
+void HoermannHcp::on_ota_global_state(ota::OTAState state, float progress, uint8_t error,
+                                      ota::OTAComponent *component) {
+  if (state == ota::OTA_STARTED) {
+    ESP_LOGD(TAG, "Update started, announcing the pause before the flash writes begin");
+    this->announce_pause();
+    return;
+  }
+  // An upload that does not go ahead must not leave the accessory mute for as long as the pause would stand.
+  if (state == ota::OTA_ABORT || state == ota::OTA_ERROR) {
+    ESP_LOGW(TAG, "The update did not go ahead, answering the bus controller normally again");
+    this->clear_pause_();
   }
 }
 #endif
