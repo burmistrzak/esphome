@@ -208,9 +208,10 @@ class HoermannHcp : public PollingComponent,
   void take_pause_transfer_(const modbus::RegisterValues &registers);
   // One pass of the bus, so the controller's next poll is answered. Separate so a test can drive the poll itself.
   virtual void service_bus_();
-  // Drives the bus until the controller takes the pause announcement or the grace window ends, so the answer
-  // goes out before the main loop stops (restart) or blocks (OTA upload). Returns true when the controller
-  // acknowledged the pause; a no-op returning the current state when no pause stands or it is already taken.
+  // Drives the bus until the controller takes the pause announcement or the shared deadline (set at announce
+  // time) passes, so the answer goes out before the main loop stops (restart) or blocks (OTA upload). Returns
+  // true when the controller acknowledged the pause; a no-op returning the current state when no pause stands,
+  // it is already taken, or the deadline has already passed.
   bool wait_for_pause_ack_();
 
   void set_valid_(bool valid);
@@ -283,8 +284,12 @@ class HoermannHcp : public PollingComponent,
   // How long the pause stands before normal answering resumes, so a restart that never comes cannot leave the
   // accessory mute for good. Covers an update transfer and then some, and runs as PAUSE_LAPSE_ID's timer.
   uint32_t pause_hold_ms_{600000};
-  // How long a restart waits for the controller to take the pause. The protocol's reference allows ~3 s.
+  // How long from the announcement the controller has to take the pause. The protocol's reference allows ~3 s.
   uint32_t pause_wait_ms_{PAUSE_WAIT_MS};
+  // Absolute deadline for the acknowledgement, set once when the pause is announced. Every wait path runs
+  // against this same deadline, so an OTA-begin wait and the shutdown wait together never exceed
+  // pause_wait_ms_ — a second wait after the deadline has passed returns at once.
+  uint32_t pause_wait_deadline_{0};
   modbus::ModbusServerHub *hub_{nullptr};
 
 #ifdef USE_HOERMANN_HCP_IDENTITY

@@ -242,6 +242,9 @@ bool HoermannHcp::announce_pause() {
   this->drop_command_();
   this->pausing_ = true;
   this->pause_confirmed_ = false;
+  // One shared deadline for every wait path: the OTA-begin wait and the shutdown wait draw from the same
+  // budget, so a controller that did not take the pause in time is not given a second full window at reboot.
+  this->pause_wait_deadline_ = now + this->pause_wait_ms_;
   // A restart that never follows must not leave the accessory mute for good. A timer rather than a deadline compared
   // in loop(): nothing then runs on every pass for ten minutes to notice it.
   this->set_timeout(PAUSE_LAPSE_ID, this->pause_hold_ms_, [this]() {
@@ -280,9 +283,10 @@ bool HoermannHcp::wait_for_pause_ack_() {
     return this->pause_confirmed_;
   // The answer that announces the pause goes out on the controller's next poll, and the main loop that would
   // carry it stops here (restart) or blocks for the whole transfer (OTA upload). Run the bus until the
-  // controller takes it, so the silence is announced rather than looking like a fault.
-  const uint32_t deadline = millis() + this->pause_wait_ms_;
-  while (!this->pause_confirmed_ && millis() < deadline) {
+  // controller takes it, so the silence is announced rather than looking like a fault. The deadline was set
+  // when the pause was announced and is shared by every wait path: once it has passed, a later wait (the
+  // shutdown after an OTA-begin timeout) returns at once instead of spending a second full window.
+  while (!this->pause_confirmed_ && millis() < this->pause_wait_deadline_) {
     this->service_bus_();
     App.feed_wdt();
     delay(1);

@@ -322,6 +322,33 @@ TEST(HoermannHcpPause, OtaErrorClearsThePause) {
   EXPECT_FALSE(door.pausing_);
   EXPECT_EQ(status_answer(door)[1] & 0x00FF, 0x01);
 }
+
+// The wait budget is set once at announce time and shared by every wait path. When the OTA-begin wait
+// times out, the shutdown after the upload does not spend a second full window — the deadline has long
+// passed while the main loop was blocked.
+TEST(HoermannHcpPause, ShutdownDoesNotWaitAgainAfterOtaBeginTimedOut) {
+  PumpingHoermannHcp door;
+  door.set_address(0x2A);
+  door.answers_poll = false;  // the controller never acknowledges
+  connect_controller(door);
+  door.pause_wait_ms_ = 30;
+
+  // OTA begin: the wait runs the full budget and times out.
+  door.on_ota_global_state(ota::OTA_STARTED, 0.0f, 0, nullptr);
+  EXPECT_TRUE(door.pausing_);
+  EXPECT_FALSE(door.pause_confirmed_);
+  const size_t passes_after_ota = door.passes;
+  EXPECT_GE(passes_after_ota, 1u);
+
+  // The upload blocks the main loop well past the deadline.
+  delay(100);
+
+  // Reboot: the shutdown wait sees the shared deadline has passed and returns at once.
+  const uint32_t started = millis();
+  door.on_safe_shutdown();
+  EXPECT_EQ(door.passes, passes_after_ota);  // no additional bus pumping
+  EXPECT_LT(millis() - started, 30u);        // no second wait window
+}
 #endif
 
 }  // namespace esphome::hoermann_hcp::testing
