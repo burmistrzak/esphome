@@ -44,6 +44,14 @@ inline RegisterValues status_answer(HoermannHcp &door, uint16_t command_reg = 0x
   return response;
 }
 
+// The controller's answer to a pause announcement: a payload transfer whose sub code and payload name the address
+// the pause applies to. Real counters carry no half marker, which bit 0x80 would add.
+inline RegisterValues pause_ack(uint8_t counter, uint8_t address, uint8_t sub_code = 0x19) {
+  return make_registers({static_cast<uint16_t>((counter << 8) | TRANSFER_COMMAND),
+                         static_cast<uint16_t>((sub_code << 8) | (address >> 8)),
+                         static_cast<uint16_t>((address & 0x00FF) << 8)});
+}
+
 // Runs one status poll and returns both command registers.
 inline std::pair<uint16_t, uint16_t> poll_command(HoermannHcp &door) {
   const RegisterValues response = status_answer(door);
@@ -89,6 +97,7 @@ class TestableHoermannHcp : public HoermannHcp {
   using HoermannHcp::calm_verified_;
   using HoermannHcp::last_poll_at_;
   using HoermannHcp::pause_calm_ms_;
+  using HoermannHcp::wait_for_calm_;
   // The evidence buffer and its boot-time dump, so a test can inspect and reset them without a real reboot.
   using HoermannHcp::dump_and_reset_evidence_;
   using HoermannHcp::evidence_;

@@ -15,14 +15,6 @@ void run_timers_after(uint32_t ms) {
   App.scheduler.call(millis());
 }
 
-// The controller's answer to a pause announcement: a payload transfer whose sub code and payload name the address
-// the pause applies to. Real counters carry no half marker, which bit 0x80 would add.
-RegisterValues pause_ack(uint8_t counter, uint8_t address, uint8_t sub_code = 0x19) {
-  return make_registers({static_cast<uint16_t>((counter << 8) | TRANSFER_COMMAND),
-                         static_cast<uint16_t>((sub_code << 8) | (address >> 8)),
-                         static_cast<uint16_t>((address & 0x00FF) << 8)});
-}
-
 // A door whose bus pass stands in for the controller's next poll, so the shutdown wait ends on the acknowledgement
 // instead of on the clock.
 class PumpingHoermannHcp : public TestableHoermannHcp {

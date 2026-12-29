@@ -119,4 +119,59 @@ TEST(HoermannHcpActuatorErrorTest, LampChangeDoesNotRepublish) {
   EXPECT_EQ(publishes, 1);
 }
 
+// ota_ready is ON only while an update can be started safely: the pause stands, the controller acknowledged it
+// and the drive is verifiably in its calm cycle. setup() publishes the initial off state. The door is static
+// because setup() registers it as a global OTA state listener, which must not outlive the object.
+TEST(HoermannHcpBinarySensorTest, OtaReadyStaysOffUntilTheDriveIsVerifiablyCalm) {
+  static TestableHoermannHcp door;
+  binary_sensor::BinarySensor sensor;
+  door.set_address(0x2A);
+  door.set_ota_ready_binary_sensor(&sensor);
+  door.pause_calm_ms_ = 5;
+
+  door.setup();
+  ASSERT_TRUE(sensor.has_state());
+  EXPECT_FALSE(sensor.state);
+
+  connect_controller(door);
+  ASSERT_TRUE(door.announce_pause());
+  EXPECT_FALSE(sensor.state);  // announced, not yet acknowledged
+
+  door.on_write_registers(COMMAND_REG, pause_ack(0x17, 0x2A));
+  ASSERT_TRUE(door.pause_confirmed_);
+  EXPECT_FALSE(sensor.state);  // acknowledged, but the drive has not fallen quiet yet
+
+  // The drive falls quiet: the wait pumps the bus until the quiet window has passed, then publishes ON.
+  EXPECT_TRUE(door.wait_for_calm_());
+  EXPECT_TRUE(door.calm_verified_);
+  EXPECT_TRUE(sensor.state);
+}
+
+// A poll after calm was verified means the drive resumed its fast cadence, and an aborted update clears the
+// pause: both take ota_ready back off.
+TEST(HoermannHcpBinarySensorTest, OtaReadyGoesOffWhenTheDriveResumesOrTheUpdateAborts) {
+  TestableHoermannHcp door;
+  binary_sensor::BinarySensor sensor;
+  door.set_address(0x2A);
+  door.set_ota_ready_binary_sensor(&sensor);
+  door.pause_calm_ms_ = 5;
+  connect_controller(door);
+  ASSERT_TRUE(door.announce_pause());
+  door.on_write_registers(COMMAND_REG, pause_ack(0x17, 0x2A));
+  ASSERT_TRUE(door.wait_for_calm_());
+  ASSERT_TRUE(sensor.state);
+
+  // The drive resumes polling: the calm cycle is over.
+  door.on_write_registers(COMMAND_REG, make_registers({0x0300, 0x0000}));
+  EXPECT_FALSE(door.calm_verified_);
+  EXPECT_FALSE(sensor.state);
+
+  // Calm verifies again, then the update aborts: the pause is cleared and ota_ready goes off with it.
+  ASSERT_TRUE(door.wait_for_calm_());
+  ASSERT_TRUE(sensor.state);
+  door.on_ota_global_state(ota::OTA_ABORT, 0.0f, 0, nullptr);
+  EXPECT_FALSE(door.pausing_);
+  EXPECT_FALSE(sensor.state);
+}
+
 }  // namespace esphome::hoermann_hcp::testing

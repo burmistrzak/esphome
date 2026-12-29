@@ -92,7 +92,10 @@ struct OtaEvidenceEvent {
 };
 
 // Plain data only: it lives in RTC memory on ESP32 (survives the update reboot, not a power cut) and must need
-// no constructor there. A magic marks a preserved buffer; boot_count counts the boots that found one.
+// no constructor there. A magic marks a preserved buffer; boot_count counts the boots that found one. Bump MAGIC
+// whenever the layout changes, so a buffer written by an older firmware is not misread. The buffer is shared by
+// all instances (MULTI_CONF): with several instances the boot dump and boot_count are per boot, not per instance,
+// and events from different buses are not distinguished.
 struct OtaEvidence {
   static constexpr uint32_t MAGIC = 0x48434550;  // "HCEP"
   static constexpr size_t CAPACITY = 16;
@@ -276,6 +279,7 @@ class HoermannHcp : public PollingComponent,
   // Drives the bus until no poll has arrived for pause_calm_ms_ — the controller has left its fast polling
   // cadence for its calm cycle, so a main-loop block no longer costs an answer — or the shared deadline passes.
   // The quiet check runs first, so a drive that has been quiet since long before this call verifies at once.
+  // Precondition: a pause stands and is acknowledged (every caller comes from a successful wait_for_pause_ack_()).
   // Returns true only when the drive is verifiably quiet; latches calm_verified_ and publishes ota_ready.
   bool wait_for_calm_();
 #ifdef USE_BINARY_SENSOR

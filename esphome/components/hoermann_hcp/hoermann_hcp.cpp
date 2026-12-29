@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "esphome/core/application.h"
+#include "esphome/core/entity_base.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -368,9 +369,9 @@ bool HoermannHcp::wait_for_pause_ack_() {
   return this->pause_confirmed_;
 }
 
+// Precondition: a pause stands and the controller has acknowledged it — every caller reaches this only after
+// wait_for_pause_ack_() returned true, and an acknowledgement is only taken while a pause stands.
 bool HoermannHcp::wait_for_calm_() {
-  if (!this->pausing_ || !this->pause_confirmed_)
-    return false;
   // The quiet check runs before every bus pass, including the first: a drive that has been quiet since before
   // this call (an update started inside the calm window a prepare_ota() opened) verifies without spending any
   // of the shared wait budget.
@@ -456,13 +457,18 @@ static const LogString *evidence_code_name(EvidenceCode code) {
   return LOG_STR("unknown");
 }
 
+// Starts a fresh evidence buffer for a boot; the magic marks it as preserved across the next reset.
+static void reset_evidence_buffer(OtaEvidence &ev, uint32_t boot_count) {
+  ev = OtaEvidence{};
+  ev.magic = OtaEvidence::MAGIC;
+  ev.boot_count = boot_count;
+}
+
 void HoermannHcp::evidence_event_(EvidenceCode code, uint8_t aux) {
   OtaEvidence &ev = evidence_buffer;
   if (ev.magic != OtaEvidence::MAGIC) {
     // No valid buffer (first boot, or a power cut cleared RTC memory): start one for this boot.
-    ev = OtaEvidence{};
-    ev.magic = OtaEvidence::MAGIC;
-    ev.boot_count = 1;
+    reset_evidence_buffer(ev, 1);
   }
   OtaEvidenceEvent &slot = ev.events[ev.head];
   slot.at_ms = millis();
@@ -478,9 +484,7 @@ void HoermannHcp::dump_and_reset_evidence_() {
   OtaEvidence &ev = evidence_buffer;
   if (ev.magic != OtaEvidence::MAGIC) {
     // Nothing survived (first boot or power cut): start a fresh buffer for this boot, nothing to dump.
-    ev = OtaEvidence{};
-    ev.magic = OtaEvidence::MAGIC;
-    ev.boot_count = 1;
+    reset_evidence_buffer(ev, 1);
     return;
   }
   ESP_LOGI(TAG,
@@ -496,9 +500,7 @@ void HoermannHcp::dump_and_reset_evidence_() {
   }
   // Reset for this boot, keeping the count of boots that found a preserved buffer.
   const uint32_t boot_count = ev.boot_count + 1;
-  ev = OtaEvidence{};
-  ev.magic = OtaEvidence::MAGIC;
-  ev.boot_count = boot_count;
+  reset_evidence_buffer(ev, boot_count);
 }
 
 void HoermannHcp::dump_config() {

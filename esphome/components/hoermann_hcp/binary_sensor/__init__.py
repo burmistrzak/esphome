@@ -49,5 +49,6 @@ async def to_code(config: ConfigType) -> None:
     if (conf := config.get(CONF_IS_CONNECTED)) is not None:
         var = await binary_sensor.new_binary_sensor(conf, hub)
         await cg.register_component(var, conf)
-    await binary_sensor.sub_binary_sensors(config, hub=hub)(CONF_ACTUATOR_ERROR)
-    await binary_sensor.sub_binary_sensors(config, hub=hub)(CONF_OTA_READY)
+    await binary_sensor.sub_binary_sensors(config, hub=hub).each(
+        CONF_ACTUATOR_ERROR, CONF_OTA_READY
+    )
