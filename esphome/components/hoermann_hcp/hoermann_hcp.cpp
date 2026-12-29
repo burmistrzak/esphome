@@ -151,6 +151,14 @@ void HoermannHcp::on_ota_global_state(ota::OTAState state, float progress, uint8
   if (state == ota::OTA_STARTED) {
     ESP_LOGD(TAG, "Update started, announcing the pause before the flash writes begin");
     this->announce_pause();
+    // The upload blocks the main loop for the whole transfer, so the announcement must go out and be
+    // acknowledged here, synchronously, before the first flash write — not lazily on a poll the blocked loop
+    // would never service.
+    if (this->wait_for_pause_ack_()) {
+      ESP_LOGI(TAG, "Bus controller took the pause, proceeding with the update");
+    } else if (this->pausing_) {
+      ESP_LOGW(TAG, "Bus controller did not take the pause, proceeding with the update anyway");
+    }
     return;
   }
   // An upload that does not go ahead must not leave the accessory mute for as long as the pause would stand.
@@ -253,18 +261,7 @@ void HoermannHcp::on_safe_shutdown() {
     ESP_LOGD(TAG, "No recent traffic, restarting without a pause");
     return;
   }
-  if (this->pause_confirmed_)
-    return;
-  // The answer that announces the pause goes out on the controller's next poll, and the main loop that would
-  // carry it stops here. Run the bus until the controller takes it, so the restart is not a bound accessory that
-  // disappeared without a word.
-  const uint32_t deadline = millis() + this->pause_wait_ms_;
-  while (!this->pause_confirmed_ && millis() < deadline) {
-    this->service_bus_();
-    App.feed_wdt();
-    delay(1);
-  }
-  if (this->pause_confirmed_) {
+  if (this->wait_for_pause_ack_()) {
     ESP_LOGI(TAG, "Bus controller took the pause, restarting");
   } else {
     ESP_LOGW(TAG, "Bus controller did not take the pause, restarting anyway");
@@ -276,6 +273,21 @@ void HoermannHcp::on_shutdown() { this->on_safe_shutdown(); }
 void HoermannHcp::service_bus_() {
   if (this->hub_ != nullptr)
     this->hub_->loop();
+}
+
+bool HoermannHcp::wait_for_pause_ack_() {
+  if (!this->pausing_ || this->pause_confirmed_)
+    return this->pause_confirmed_;
+  // The answer that announces the pause goes out on the controller's next poll, and the main loop that would
+  // carry it stops here (restart) or blocks for the whole transfer (OTA upload). Run the bus until the
+  // controller takes it, so the silence is announced rather than looking like a fault.
+  const uint32_t deadline = millis() + this->pause_wait_ms_;
+  while (!this->pause_confirmed_ && millis() < deadline) {
+    this->service_bus_();
+    App.feed_wdt();
+    delay(1);
+  }
+  return this->pause_confirmed_;
 }
 
 void HoermannHcp::clear_pause_() {
@@ -345,6 +357,7 @@ modbus::ResponseStatus HoermannHcp::on_read_holding_registers(uint16_t start_add
         registers.push_back(static_cast<uint16_t>(RESPONSE_PAUSE | command));
         registers.push_back(this->get_address());
         push_zeros(registers, 5);
+        ESP_LOGD(TAG, "Pause announcement answered poll counter 0x%02X", static_cast<uint8_t>(counter >> 8));
         break;
       }
       // Command request: return the internal state, injecting any pending command.

@@ -213,4 +213,115 @@ TEST(HoermannHcpPause, ShutdownDoesNotWaitAgainAfterThePauseWasTaken) {
   EXPECT_LT(millis() - started, 1000u);
 }
 
+#ifdef USE_OTA_STATE_LISTENER
+// The OTA upload blocks the main loop for the whole transfer, so the pause must be announced and acknowledged
+// synchronously at OTA_STARTED — not lazily on a poll the blocked loop would never service.
+TEST(HoermannHcpPause, OtaBeginDrivesTheBusUntilTheControllerTakesThePause) {
+  PumpingHoermannHcp door;
+  door.set_address(0x2A);
+  door.answers_poll = true;
+  connect_controller(door);
+  door.pause_wait_ms_ = 5000;
+
+  door.on_ota_global_state(ota::OTA_STARTED, 0.0f, 0, nullptr);
+
+  EXPECT_TRUE(door.pausing_);
+  EXPECT_TRUE(door.pause_confirmed_);
+  EXPECT_EQ(door.passes, 1u);
+}
+
+// Nobody has been heard from, so there is nothing to announce and the update must not wait for one.
+TEST(HoermannHcpPause, OtaBeginWithoutAControllerReturnsAtOnce) {
+  PumpingHoermannHcp door;
+  door.set_address(0x2A);
+  door.pause_wait_ms_ = 5000;
+
+  const uint32_t started = millis();
+  door.on_ota_global_state(ota::OTA_STARTED, 0.0f, 0, nullptr);
+
+  EXPECT_FALSE(door.pausing_);
+  EXPECT_EQ(door.passes, 0u);
+  EXPECT_LT(millis() - started, 1000u);
+}
+
+// A controller that never acknowledges must not hold the update forever.
+TEST(HoermannHcpPause, OtaBeginGivesUpAfterTheGraceWindow) {
+  PumpingHoermannHcp door;
+  door.set_address(0x2A);
+  door.answers_poll = false;
+  connect_controller(door);
+  door.pause_wait_ms_ = 30;
+
+  door.on_ota_global_state(ota::OTA_STARTED, 0.0f, 0, nullptr);
+
+  EXPECT_TRUE(door.pausing_);
+  EXPECT_FALSE(door.pause_confirmed_);
+  EXPECT_GE(door.passes, 1u);
+}
+
+// A pause already taken (e.g. by the YAML on_begin action) costs the OTA-begin path no second wait.
+TEST(HoermannHcpPause, OtaBeginDoesNotWaitAgainAfterThePauseWasTaken) {
+  PumpingHoermannHcp door;
+  door.set_address(0x2A);
+  connect_controller(door);
+  door.pause_wait_ms_ = 5000;
+  ASSERT_TRUE(door.announce_pause());
+  door.pause_confirmed_ = true;
+
+  const uint32_t started = millis();
+  door.on_ota_global_state(ota::OTA_STARTED, 0.0f, 0, nullptr);
+
+  EXPECT_EQ(door.passes, 0u);
+  EXPECT_LT(millis() - started, 1000u);
+}
+
+// The YAML on_begin action fires the same OTA_STARTED state and calls announce_pause() first. The state
+// listener must still run the wait even when announce_pause() returns false because the pause already stands.
+TEST(HoermannHcpPause, OtaBeginWaitsWhenYamlActionAlreadyAnnounced) {
+  PumpingHoermannHcp door;
+  door.set_address(0x2A);
+  door.answers_poll = true;
+  connect_controller(door);
+  door.pause_wait_ms_ = 5000;
+  // The YAML on_begin action fired first: the pause stands but is not yet acknowledged.
+  ASSERT_TRUE(door.announce_pause());
+  EXPECT_FALSE(door.pause_confirmed_);
+
+  door.on_ota_global_state(ota::OTA_STARTED, 0.0f, 0, nullptr);
+
+  EXPECT_TRUE(door.pause_confirmed_);
+  EXPECT_EQ(door.passes, 1u);
+}
+
+// An upload that does not go ahead must not leave the accessory mute: the abort clears the pause.
+TEST(HoermannHcpPause, OtaAbortClearsThePause) {
+  PumpingHoermannHcp door;
+  door.set_address(0x2A);
+  connect_controller(door);
+  ASSERT_TRUE(door.announce_pause());
+  EXPECT_TRUE(door.pausing_);
+
+  door.on_ota_global_state(ota::OTA_ABORT, 0.0f, 0, nullptr);
+
+  EXPECT_FALSE(door.pausing_);
+  EXPECT_FALSE(door.pause_confirmed_);
+  // Normal answering resumes: the status poll carries the ordinary code again.
+  EXPECT_EQ(status_answer(door)[1] & 0x00FF, 0x01);
+}
+
+// Same for an upload that fails partway through.
+TEST(HoermannHcpPause, OtaErrorClearsThePause) {
+  PumpingHoermannHcp door;
+  door.set_address(0x2A);
+  connect_controller(door);
+  ASSERT_TRUE(door.announce_pause());
+  EXPECT_TRUE(door.pausing_);
+
+  door.on_ota_global_state(ota::OTA_ERROR, 0.0f, 1, nullptr);
+
+  EXPECT_FALSE(door.pausing_);
+  EXPECT_EQ(status_answer(door)[1] & 0x00FF, 0x01);
+}
+#endif
+
 }  // namespace esphome::hoermann_hcp::testing

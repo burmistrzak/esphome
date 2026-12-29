@@ -208,6 +208,10 @@ class HoermannHcp : public PollingComponent,
   void take_pause_transfer_(const modbus::RegisterValues &registers);
   // One pass of the bus, so the controller's next poll is answered. Separate so a test can drive the poll itself.
   virtual void service_bus_();
+  // Drives the bus until the controller takes the pause announcement or the grace window ends, so the answer
+  // goes out before the main loop stops (restart) or blocks (OTA upload). Returns true when the controller
+  // acknowledged the pause; a no-op returning the current state when no pause stands or it is already taken.
+  bool wait_for_pause_ack_();
 
   void set_valid_(bool valid);
   void set_door_state_(DoorState state);
