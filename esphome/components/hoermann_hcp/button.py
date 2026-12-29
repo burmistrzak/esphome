@@ -9,13 +9,15 @@ DEPENDENCIES = ["hoermann_hcp"]
 
 CONF_ANNOUNCE_PAUSE = "announce_pause"
 CONF_HALF_OPEN = "half_open"
+CONF_PREPARE_OTA = "prepare_ota"
 CONF_VENT = "vent"
 
 ICON_ANNOUNCE_PAUSE = "mdi:pause-circle-outline"
 ICON_GARAGE_OPEN_VARIANT = "mdi:garage-open-variant"
+ICON_PREPARE_OTA = "mdi:update"
 
 
-BUTTON_KEYS = (CONF_VENT, CONF_HALF_OPEN, CONF_ANNOUNCE_PAUSE)
+BUTTON_KEYS = (CONF_VENT, CONF_HALF_OPEN, CONF_ANNOUNCE_PAUSE, CONF_PREPARE_OTA)
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
@@ -32,6 +34,11 @@ CONFIG_SCHEMA = cv.All(
                 icon=ICON_ANNOUNCE_PAUSE,
                 entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
             ),
+            cv.Optional(CONF_PREPARE_OTA): button.button_schema(
+                button.ApplyButton,
+                icon=ICON_PREPARE_OTA,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
         }
     ),
     cv.has_at_least_one_key(*BUTTON_KEYS),
@@ -43,3 +50,4 @@ async def to_code(config: ConfigType) -> None:
     await buttons(CONF_VENT, None, apply="vent_door()")
     await buttons(CONF_HALF_OPEN, None, apply="half_open_door()")
     await buttons(CONF_ANNOUNCE_PAUSE, None, apply="announce_pause()")
+    await buttons(CONF_PREPARE_OTA, None, apply="prepare_ota()")

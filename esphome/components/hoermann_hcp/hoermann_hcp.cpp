@@ -8,9 +8,24 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
+#ifdef USE_ESP32
+#include "esp_attr.h"
+#endif
+
 namespace esphome::hoermann_hcp {
 
 ESPHOME_LOG_TAG(TAG, "hoermann_hcp");
+
+// Evidence of the pause/OTA sequence, shared by all instances. On ESP32 it lives in RTC slow memory, which
+// esp_restart preserves, so the sequence survives the update reboot that drops the log socket; a power cut
+// clears it, and the magic then marks the buffer as empty. Every other platform gets a plain static.
+#ifdef USE_ESP32
+static RTC_DATA_ATTR OtaEvidence evidence_buffer{};
+#else
+static OtaEvidence evidence_buffer{};
+#endif
+
+OtaEvidence &HoermannHcp::evidence_() { return evidence_buffer; }
 
 // Command gating and expiry, queue refusal, and broadcast staleness are deliberate: they keep one-shot user
 // commands from firing late or against stale state.
@@ -143,14 +158,25 @@ static void log_identity_value(text_sensor::TextSensor *sensor) {
 }
 #endif
 
-#ifdef USE_OTA_STATE_LISTENER
 void HoermannHcp::setup() {
+  // The update reboot preserves the evidence buffer, so the previous boot's sequence is dumped now, while the
+  // log still reaches every client that reconnects after the reboot.
+  this->dump_and_reset_evidence_();
+#ifdef USE_BINARY_SENSOR
+  this->publish_ota_ready_();
+#endif
+#ifdef USE_OTA_STATE_LISTENER
   // An update writes flash before teardown runs, so the pause has to be announced from the transfer's own start.
   ota::get_global_ota_callback()->add_global_state_listener(this);
+#endif
 }
 
+#ifdef USE_OTA_STATE_LISTENER
 void HoermannHcp::on_ota_global_state(ota::OTAState state, float progress, uint8_t error,
                                       ota::OTAComponent *component) {
+  // Progress arrives about once a second during the transfer and would flood the evidence ring.
+  if (state != ota::OTA_IN_PROGRESS)
+    this->evidence_event_(EvidenceCode::EVIDENCE_CODE_OTA_STATE, static_cast<uint8_t>(state));
   if (state == ota::OTA_STARTED) {
     ESP_LOGD(TAG, "Update started, announcing the pause before the flash writes begin");
     this->announce_pause();
@@ -159,6 +185,14 @@ void HoermannHcp::on_ota_global_state(ota::OTAState state, float progress, uint8
     // would never service.
     if (this->wait_for_pause_ack_()) {
       ESP_LOGI(TAG, "Bus controller took the pause, proceeding with the update");
+      // An acknowledgement alone does not mean the drive fell quiet: after a rejected first answer it keeps
+      // polling. Verify the calm cycle before the upload blocks the loop. There is no veto on the update, so
+      // when the drive keeps polling this only records that the coming block is unsafe.
+      if (this->wait_for_calm_()) {
+        ESP_LOGI(TAG, "Bus controller is in its calm cycle, the update can block the main loop");
+      } else {
+        ESP_LOGW(TAG, "Bus controller is not verifiably calm, proceeding with the update anyway");
+      }
     } else if (this->pausing_) {
       ESP_LOGW(TAG, "Bus controller did not take the pause, proceeding with the update anyway");
     }
@@ -245,6 +279,10 @@ bool HoermannHcp::announce_pause() {
   this->drop_command_();
   this->pausing_ = true;
   this->pause_confirmed_ = false;
+  this->calm_verified_ = false;
+#ifdef USE_BINARY_SENSOR
+  this->publish_ota_ready_();
+#endif
   // One shared deadline for every wait path: the OTA-begin wait and the shutdown wait draw from the same
   // budget, so a controller that did not take the pause in time is not given a second full window at reboot.
   this->pause_wait_deadline_ = now + this->pause_wait_ms_;
@@ -255,6 +293,36 @@ bool HoermannHcp::announce_pause() {
     this->clear_pause_();
   });
   ESP_LOGI(TAG, "Telling the bus controller this accessory is going quiet");
+  this->evidence_event_(EvidenceCode::EVIDENCE_CODE_PAUSE_ANNOUNCED, 0);
+  return true;
+}
+
+bool HoermannHcp::prepare_ota() {
+  // The two-step update: get the drive verifiably calm NOW, while the main loop still runs, so the update's
+  // blocks (which start at its TCP connect, before any state listener fires) never delay a bus answer.
+  if (!this->pausing_ && !this->announce_pause()) {
+    ESP_LOGW(TAG, "Cannot prepare the update, no recent request from the bus controller");
+    this->evidence_event_(EvidenceCode::EVIDENCE_CODE_PREPARE, 0);
+    return false;
+  }
+  if (!this->wait_for_pause_ack_()) {
+    // The pause achieved nothing: clear it now rather than mute the accessory until the lapse timer.
+    ESP_LOGW(TAG, "Bus controller did not take the pause, not preparing the update");
+    this->clear_pause_();
+    this->evidence_event_(EvidenceCode::EVIDENCE_CODE_PREPARE, 0);
+    return false;
+  }
+  if (!this->wait_for_calm_()) {
+    // Acknowledged but not verifiably quiet within the budget (the run-B pattern): blocking now would cost
+    // answers. Clear the pause so normal answering resumes; the operator sees ota_ready stay off and must not
+    // start the update.
+    ESP_LOGW(TAG, "Bus controller did not fall quiet within the wait budget, not preparing the update");
+    this->clear_pause_();
+    this->evidence_event_(EvidenceCode::EVIDENCE_CODE_PREPARE, 0);
+    return false;
+  }
+  ESP_LOGI(TAG, "Update prepared: the bus controller is in its calm cycle, start the update now");
+  this->evidence_event_(EvidenceCode::EVIDENCE_CODE_PREPARE, 1);
   return true;
 }
 
@@ -294,13 +362,143 @@ bool HoermannHcp::wait_for_pause_ack_() {
     App.feed_wdt();
     delay(1);
   }
+  this->evidence_event_(EvidenceCode::EVIDENCE_CODE_WAIT_EXIT,
+                        this->pause_confirmed_ ? static_cast<uint8_t>(WaitResult::WAIT_RESULT_CONFIRMED)
+                                               : static_cast<uint8_t>(WaitResult::WAIT_RESULT_TIMEOUT));
   return this->pause_confirmed_;
 }
 
+bool HoermannHcp::wait_for_calm_() {
+  if (!this->pausing_ || !this->pause_confirmed_)
+    return false;
+  // The quiet check runs before every bus pass, including the first: a drive that has been quiet since before
+  // this call (an update started inside the calm window a prepare_ota() opened) verifies without spending any
+  // of the shared wait budget.
+  while (true) {
+    if (millis() - this->last_poll_at_ >= this->pause_calm_ms_) {
+      this->calm_verified_ = true;
+#ifdef USE_BINARY_SENSOR
+      this->publish_ota_ready_();
+#endif
+      ESP_LOGI(TAG, "Bus controller fell quiet, its calm cycle has begun");
+      this->evidence_event_(EvidenceCode::EVIDENCE_CODE_WAIT_EXIT, static_cast<uint8_t>(WaitResult::WAIT_RESULT_CALM));
+      return true;
+    }
+    if (millis() >= this->pause_wait_deadline_)
+      break;
+    this->service_bus_();
+    App.feed_wdt();
+    delay(1);
+  }
+  ESP_LOGW(TAG, "Bus controller did not fall quiet within the wait budget");
+  this->evidence_event_(EvidenceCode::EVIDENCE_CODE_WAIT_EXIT, static_cast<uint8_t>(WaitResult::WAIT_RESULT_NOT_CALM));
+  return false;
+}
+
 void HoermannHcp::clear_pause_() {
+  const bool stood = this->pausing_;
   this->pausing_ = false;
   this->pause_confirmed_ = false;
+  this->calm_verified_ = false;
+#ifdef USE_BINARY_SENSOR
+  this->publish_ota_ready_();
+#endif
   this->cancel_timeout(PAUSE_LAPSE_ID);
+  if (stood)
+    this->evidence_event_(EvidenceCode::EVIDENCE_CODE_PAUSE_CLEARED, 0);
+}
+
+void HoermannHcp::note_poll_() {
+  const uint32_t now = millis();
+  if (this->pausing_ && this->last_poll_at_ != 0) {
+    // The gap between two serviced polls while a pause stands grows by any main-loop block that delayed this
+    // poll's answer: the device-side evidence of a block (the wire latency itself needs the analyzer).
+    const uint32_t gap = now - this->last_poll_at_;
+    if (gap > evidence_buffer.max_poll_gap_ms)
+      evidence_buffer.max_poll_gap_ms = gap;
+  }
+  this->last_poll_at_ = now;
+  if (this->calm_verified_) {
+    // The drive resumed its fast cadence: the calm cycle is over and an update must not block now.
+    this->calm_verified_ = false;
+    ESP_LOGW(TAG, "Bus controller resumed polling, the calm cycle is over");
+#ifdef USE_BINARY_SENSOR
+    this->publish_ota_ready_();
+#endif
+  }
+}
+
+#ifdef USE_BINARY_SENSOR
+void HoermannHcp::publish_ota_ready_() {
+  PUBLISH_STATE(this->ota_ready_binary_sensor_, this->pausing_ && this->pause_confirmed_ && this->calm_verified_);
+}
+#endif
+
+// Names for the evidence dump, as LogStrings so they can live in flash like every other fixed name here.
+static const LogString *evidence_code_name(EvidenceCode code) {
+  switch (code) {
+    case EvidenceCode::EVIDENCE_CODE_OTA_STATE:
+      return LOG_STR("ota state");
+    case EvidenceCode::EVIDENCE_CODE_PAUSE_ANNOUNCED:
+      return LOG_STR("pause announced");
+    case EvidenceCode::EVIDENCE_CODE_PAUSE_ANSWER:
+      return LOG_STR("pause answer sent");
+    case EvidenceCode::EVIDENCE_CODE_PAUSE_ACK:
+      return LOG_STR("pause acknowledged");
+    case EvidenceCode::EVIDENCE_CODE_WAIT_EXIT:
+      return LOG_STR("wait exit");
+    case EvidenceCode::EVIDENCE_CODE_PREPARE:
+      return LOG_STR("prepare ota");
+    case EvidenceCode::EVIDENCE_CODE_PAUSE_CLEARED:
+      return LOG_STR("pause cleared");
+  }
+  // The code comes back out of the buffer as a plain byte, so an out-of-range value stays possible.
+  return LOG_STR("unknown");
+}
+
+void HoermannHcp::evidence_event_(EvidenceCode code, uint8_t aux) {
+  OtaEvidence &ev = evidence_buffer;
+  if (ev.magic != OtaEvidence::MAGIC) {
+    // No valid buffer (first boot, or a power cut cleared RTC memory): start one for this boot.
+    ev = OtaEvidence{};
+    ev.magic = OtaEvidence::MAGIC;
+    ev.boot_count = 1;
+  }
+  OtaEvidenceEvent &slot = ev.events[ev.head];
+  slot.at_ms = millis();
+  slot.code = static_cast<uint8_t>(code);
+  slot.aux = aux;
+  slot.spare = 0;
+  ev.head = (ev.head + 1) % OtaEvidence::CAPACITY;
+  if (ev.count < OtaEvidence::CAPACITY)
+    ev.count++;
+}
+
+void HoermannHcp::dump_and_reset_evidence_() {
+  OtaEvidence &ev = evidence_buffer;
+  if (ev.magic != OtaEvidence::MAGIC) {
+    // Nothing survived (first boot or power cut): start a fresh buffer for this boot, nothing to dump.
+    ev = OtaEvidence{};
+    ev.magic = OtaEvidence::MAGIC;
+    ev.boot_count = 1;
+    return;
+  }
+  ESP_LOGI(TAG,
+           "Previous boot (boot %u) pause/OTA evidence: %u events, longest gap between serviced polls while "
+           "paused %u ms",
+           (unsigned) ev.boot_count, (unsigned) ev.count, (unsigned) ev.max_poll_gap_ms);
+  // Oldest first: once the ring has wrapped, the oldest slot is the one head points at.
+  const uint8_t start = ev.count < OtaEvidence::CAPACITY ? 0 : ev.head;
+  for (uint8_t i = 0; i < ev.count; i++) {
+    const OtaEvidenceEvent &event = ev.events[(start + i) % OtaEvidence::CAPACITY];
+    ESP_LOGI(TAG, "  +%u ms: %s (aux %u)", (unsigned) event.at_ms,
+             LOG_STR_ARG(evidence_code_name(static_cast<EvidenceCode>(event.code))), (unsigned) event.aux);
+  }
+  // Reset for this boot, keeping the count of boots that found a preserved buffer.
+  const uint32_t boot_count = ev.boot_count + 1;
+  ev = OtaEvidence{};
+  ev.magic = OtaEvidence::MAGIC;
+  ev.boot_count = boot_count;
 }
 
 void HoermannHcp::dump_config() {
@@ -365,6 +563,7 @@ modbus::ResponseStatus HoermannHcp::on_read_holding_registers(uint16_t start_add
         registers.push_back(this->get_address());
         push_zeros(registers, 5);
         ESP_LOGD(TAG, "Pause announcement answered poll counter 0x%02X", static_cast<uint8_t>(counter >> 8));
+        this->evidence_event_(EvidenceCode::EVIDENCE_CODE_PAUSE_ANSWER, static_cast<uint8_t>(counter >> 8));
         break;
       }
       // Command request: return the internal state, injecting any pending command.
@@ -423,6 +622,7 @@ modbus::ResponseStatus HoermannHcp::on_write_registers(uint16_t start_address,
     // 0x17 write half: stash the command register so the following read half can echo its message counter and
     // command byte back from STATE_REG. The hub always runs the write before the read within one request.
     this->record_response_();
+    this->note_poll_();
     this->command_reg_value_ = registers[0];
     this->status_poll_pending_ = true;
 #ifdef USE_HOERMANN_HCP_IDENTITY
@@ -702,6 +902,7 @@ void HoermannHcp::take_pause_transfer_(const modbus::RegisterValues &registers) 
   // transition rather than once per delivery.
   if (!this->pause_confirmed_) {
     ESP_LOGI(TAG, "Bus controller acknowledged the pause");
+    this->evidence_event_(EvidenceCode::EVIDENCE_CODE_PAUSE_ACK, static_cast<uint8_t>(registers[0] >> 8));
   }
   this->pause_confirmed_ = true;
 }

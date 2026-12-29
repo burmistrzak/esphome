@@ -129,6 +129,15 @@ automation.register_apply_action(
     automation.ApplyCall("announce_pause()"),
 )
 
+# Two-step update: announce the pause and wait until the drive is verifiably in its calm cycle (ota_ready), so the
+# upload can be started without any main-loop block delaying a bus answer. Bounded by the same shared wait
+# deadline as every other pause wait path.
+automation.register_apply_action(
+    "hoermann_hcp.prepare_ota",
+    automation.maybe_simple_id({cv.GenerateID(): cv.use_id(HoermannHcp)}),
+    automation.ApplyCall("prepare_ota()"),
+)
+
 
 async def to_code(config: ConfigType) -> None:
     var = await cg.new_component(config)

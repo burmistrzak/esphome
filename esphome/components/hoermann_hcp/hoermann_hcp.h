@@ -64,6 +64,48 @@ enum class IdentityPhase : uint8_t {
 };
 #endif
 
+// What a wait path ended with, recorded as the aux byte of an EVIDENCE_CODE_WAIT_EXIT event.
+enum class WaitResult : uint8_t {
+  WAIT_RESULT_CONFIRMED = 0,  // the controller acknowledged the pause
+  WAIT_RESULT_TIMEOUT = 1,    // the shared deadline passed first
+  WAIT_RESULT_CALM = 2,       // the drive fell quiet (calm cycle verified)
+  WAIT_RESULT_NOT_CALM = 3,   // no quiet window fit inside the wait budget
+};
+
+// Events of the pause/OTA sequence kept across the update reboot, so the log socket drop at upload start cannot
+// hide them. Dumped as log lines at the next boot.
+enum class EvidenceCode : uint8_t {
+  EVIDENCE_CODE_OTA_STATE = 1,  // aux = ota::OTAState
+  EVIDENCE_CODE_PAUSE_ANNOUNCED = 2,
+  EVIDENCE_CODE_PAUSE_ANSWER = 3,  // aux = the answered poll's counter
+  EVIDENCE_CODE_PAUSE_ACK = 4,     // aux = the acknowledgement's counter
+  EVIDENCE_CODE_WAIT_EXIT = 5,     // aux = WaitResult
+  EVIDENCE_CODE_PREPARE = 6,       // aux = 1 when the drive was verifiably calm, 0 otherwise
+  EVIDENCE_CODE_PAUSE_CLEARED = 7,
+};
+
+struct OtaEvidenceEvent {
+  uint32_t at_ms;
+  uint8_t code;
+  uint8_t aux;
+  uint16_t spare;
+};
+
+// Plain data only: it lives in RTC memory on ESP32 (survives the update reboot, not a power cut) and must need
+// no constructor there. A magic marks a preserved buffer; boot_count counts the boots that found one.
+struct OtaEvidence {
+  static constexpr uint32_t MAGIC = 0x48434550;  // "HCEP"
+  static constexpr size_t CAPACITY = 16;
+  uint32_t magic;
+  uint32_t boot_count;
+  // Largest gap between two serviced polls while a pause stands: the device-side evidence of a main-loop block
+  // (the wire answer latency itself needs the analyzer, the UART gives no receive timestamps).
+  uint32_t max_poll_gap_ms;
+  uint8_t head;
+  uint8_t count;
+  OtaEvidenceEvent events[CAPACITY];
+};
+
 // Sent once, in a single status answer, as Hoermann's own bus accessory does.
 struct HoermannHcpCommand {
   const char *name;
@@ -78,6 +120,9 @@ class HoermannHcp : public PollingComponent,
                     public modbus::ModbusServerDevice {
 #ifdef USE_BINARY_SENSOR
   SUB_BINARY_SENSOR(actuator_error)
+  // ON while the drive is verifiably in its calm pause cycle, so an update can be started without a main-loop
+  // block ever delaying a bus answer.
+  SUB_BINARY_SENSOR(ota_ready)
 #endif
 #ifdef USE_HOERMANN_HCP_IDENTITY
   // The motor is asked for these only when one of them is configured.
@@ -86,10 +131,9 @@ class HoermannHcp : public PollingComponent,
 #endif
 
  public:
-#ifdef USE_OTA_STATE_LISTENER
-  // Registers the OTA state listener, so an update announces the pause before its flash writes begin.
+  // Dumps the previous boot's pause/OTA evidence, which the update reboot preserves in RTC memory, and registers
+  // the OTA state listener, so an update announces the pause before its flash writes begin.
   void setup() override;
-#endif
   void update() override;
   void loop() override;
   void dump_config() override;
@@ -127,6 +171,19 @@ class HoermannHcp : public PollingComponent,
    * Returns false when nobody is listening, where there is nothing to announce.
    */
   bool announce_pause();
+
+  /** Prepares an update so it can be started without ever delaying a bus answer (the two-step update).
+   *
+   * Announces the pause, drives the bus until the controller acknowledges it, and then keeps driving until no
+   * poll has arrived for pause_calm_ms_ — the controller has left its ~65 ms polling cadence for its calm cycle,
+   * in which an update's main-loop blocks cost no answer. Only then returns true, and ota_ready says the same,
+   * so the upload can be started inside the calm window. On any failure the pause is cleared again: an
+   * unacknowledged or un-calmed pause achieved nothing and must not mute the accessory until its lapse timer.
+   *
+   * Bounded by the same shared deadline as every other wait path (pause_wait_ms_ from the announcement), WDT-fed,
+   * with the bus serviced throughout, so no poll goes unanswered while this runs.
+   */
+  bool prepare_ota();
 
   // Registered by child entities to be notified when the door state changes.
   template<typename F> void add_on_state_callback(F &&callback) {
@@ -167,6 +224,9 @@ class HoermannHcp : public PollingComponent,
 
  protected:
   void record_response_();
+  // Every 0x17 write half is a poll (broadcasts never reach it): tracks the cadence the calm-cycle check and
+  // the block evidence rely on.
+  void note_poll_();
   // Lifts the pause together with the timer that would end it, so nothing fires for a pause that no longer stands.
   void clear_pause_();
   bool command_door_(const HoermannHcpCommand &command);
@@ -213,6 +273,21 @@ class HoermannHcp : public PollingComponent,
   // true when the controller acknowledged the pause; a no-op returning the current state when no pause stands,
   // it is already taken, or the deadline has already passed.
   bool wait_for_pause_ack_();
+  // Drives the bus until no poll has arrived for pause_calm_ms_ — the controller has left its fast polling
+  // cadence for its calm cycle, so a main-loop block no longer costs an answer — or the shared deadline passes.
+  // The quiet check runs first, so a drive that has been quiet since long before this call verifies at once.
+  // Returns true only when the drive is verifiably quiet; latches calm_verified_ and publishes ota_ready.
+  bool wait_for_calm_();
+#ifdef USE_BINARY_SENSOR
+  // Publishes ota_ready from the pause state: ON only while the pause stands, is acknowledged and the drive is
+  // verifiably calm.
+  void publish_ota_ready_();
+#endif
+  // Evidence of the pause/OTA sequence, kept across the update reboot (RTC memory on ESP32) because the log
+  // socket drops when the upload starts. Recorded with evidence_event_(), dumped and reset by
+  // dump_and_reset_evidence_() at the next boot.
+  void evidence_event_(EvidenceCode code, uint8_t aux);
+  void dump_and_reset_evidence_();
 
   void set_valid_(bool valid);
   void set_door_state_(DoorState state);
@@ -281,6 +356,9 @@ class HoermannHcp : public PollingComponent,
   // The announcement that this accessory is going quiet.
   bool pausing_{false};
   bool pause_confirmed_{false};
+  // Latched result of wait_for_calm_(): the drive has left its fast polling cadence for its calm cycle. Cleared
+  // by any serviced poll (the drive resumed), by clear_pause_() and by a new announcement.
+  bool calm_verified_{false};
   // How long the pause stands before normal answering resumes, so a restart that never comes cannot leave the
   // accessory mute for good. Covers an update transfer and then some, and runs as PAUSE_LAPSE_ID's timer.
   uint32_t pause_hold_ms_{600000};
@@ -290,7 +368,14 @@ class HoermannHcp : public PollingComponent,
   // against this same deadline, so an OTA-begin wait and the shutdown wait together never exceed
   // pause_wait_ms_ — a second wait after the deadline has passed returns at once.
   uint32_t pause_wait_deadline_{0};
+  // Quiet window that proves the drive left its ~65 ms polling cadence for its calm cycle: well above the
+  // cadence's largest observed gap (~143 ms), well inside the calm cycle (~42 s) and the shared wait budget.
+  uint32_t pause_calm_ms_{1000};
+  // Last serviced poll (the 0x17 write half), excluding broadcasts, which continue through the calm cycle.
+  uint32_t last_poll_at_{0};
   modbus::ModbusServerHub *hub_{nullptr};
+  // The shared evidence buffer (file-static in the .cpp, RTC memory on ESP32), reachable so tests can inspect it.
+  static OtaEvidence &evidence_();
 
 #ifdef USE_HOERMANN_HCP_IDENTITY
   uint32_t identity_asked_at_{0};

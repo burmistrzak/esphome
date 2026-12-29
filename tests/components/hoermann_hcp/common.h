@@ -85,6 +85,14 @@ class TestableHoermannHcp : public HoermannHcp {
   using HoermannHcp::pausing_;
   // The shutdown wait ends on the acknowledgement, so its grace window only needs reaching for the giving-up test.
   using HoermannHcp::pause_wait_ms_;
+  // The calm-cycle check and its latch, plus the poll cadence bookkeeping behind them.
+  using HoermannHcp::calm_verified_;
+  using HoermannHcp::last_poll_at_;
+  using HoermannHcp::pause_calm_ms_;
+  // The evidence buffer and its boot-time dump, so a test can inspect and reset them without a real reboot.
+  using HoermannHcp::dump_and_reset_evidence_;
+  using HoermannHcp::evidence_;
+  using HoermannHcp::evidence_event_;
 };
 
 }  // namespace esphome::hoermann_hcp::testing
