@@ -18,7 +18,7 @@ TEST(HoermannHcpReadWrite, TeachFrameNaksTheCommand) {
   EXPECT_EQ(response[1], 0x04FE);  // transfer command, NAKed
 }
 
-// Any other empty command keeps the status word it has always carried: only teach frames are NAKed, because a
+// Any other empty command keeps the 0x04 code rather than being NAKed: only teach frames are refused, because a
 // routine poll answered with a NAK would be a change nothing backs.
 TEST(HoermannHcpReadWrite, EmptyPollKeepsTheStatusWord) {
   HoermannHcp door;

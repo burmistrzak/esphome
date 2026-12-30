@@ -8,7 +8,7 @@
 
 namespace esphome::hoermann_hcp {
 
-class HoermannHcpCover : public cover::Cover, public Component {
+class HoermannHcpCover final : public cover::Cover, public Component {
  public:
   explicit HoermannHcpCover(HoermannHcp *parent) : parent_(parent) {}
 

@@ -71,6 +71,12 @@ class TestableHoermannHcp : public HoermannHcp {
   using HoermannHcp::light_since_;
   using HoermannHcp::light_command_sent_;
   using HoermannHcp::set_valid_;
+  // The hold is a timer, so its length has to be reachable to keep the lapse test quick.
+  using HoermannHcp::pause_confirmed_;
+  using HoermannHcp::pause_hold_ms_;
+  using HoermannHcp::pausing_;
+  // The shutdown wait ends on the acknowledgement, so its grace window only needs reaching for the giving-up test.
+  using HoermannHcp::pause_wait_ms_;
 };
 
 }  // namespace esphome::hoermann_hcp::testing

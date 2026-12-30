@@ -12,6 +12,9 @@
 #ifdef USE_HOERMANN_HCP_IDENTITY
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
+#ifdef USE_OTA_STATE_LISTENER
+#include "esphome/components/ota/ota_backend.h"
+#endif
 
 namespace esphome::hoermann_hcp {
 
@@ -28,18 +31,29 @@ enum class DoorState : uint8_t {
   STOPPED,
 };
 
+// Counter of the transfer the read half of the frame acknowledges. Real counters have the 0x80 half marker
+// stripped, so this value never occurs.
+static constexpr uint8_t NO_TRANSFER_ANSWER = 0xFF;
+// A payload transfer names its kind in the high byte of the second command register and carries this command in
+// the low byte of the first. The answer carries the same command with one of these codes.
+static constexpr uint8_t TRANSFER_COMMAND = 0x04;
+static constexpr uint8_t TRANSFER_ACK = 0xFD;
+static constexpr uint8_t TRANSFER_NAK = 0xFE;
+// How long a restart waits for the controller to take the pause announcement. The protocol's reference allows
+// about three seconds between the acknowledgement and the reset it precedes.
+static constexpr uint32_t PAUSE_WAIT_MS = 3500;
+// Scheduler id of the timer that ends the pause when no restart follows it.
+static constexpr uint32_t PAUSE_LAPSE_ID = 0;
+
 #ifdef USE_HOERMANN_HCP_IDENTITY
 // Payload registers of each value, two bytes each.
 static constexpr size_t SERIAL_FIRST_HALF_REGS = 7;
 static constexpr size_t SERIAL_SECOND_HALF_REGS = 6;
 static constexpr size_t FIRMWARE_REGS = 6;
-// Counter of the transfer the read half of the frame acknowledges. Real counters have the 0x80 half marker
-// stripped, so this value never occurs.
-static constexpr uint8_t NO_TRANSFER_ANSWER = 0xFF;
 
 // Where the identity exchange stands. The low nibble is the code the motor is asked with, 0 while nothing is
-// outstanding. Like Hoermann's own bus accessory, the first status answer stays ordinary. Older motors (index B1
-// seen) send the whole serial number in one frame, without the half marker.
+// outstanding. Like Hoermann's own bus accessory, the first status answer stays ordinary. Older motors send the
+// whole serial number in one frame, without the half marker.
 enum class IdentityPhase : uint8_t {
   IDENTITY_PHASE_IDLE = 0x00,
   IDENTITY_PHASE_DONE = 0x10,
@@ -57,9 +71,16 @@ struct HoermannHcpCommand {
   uint16_t value_2{0x0000};
 };
 
-class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
+class HoermannHcp : public PollingComponent,
+#ifdef USE_OTA_STATE_LISTENER
+                    public ota::OTAGlobalStateListener,
+#endif
+                    public modbus::ModbusServerDevice {
 #ifdef USE_BINARY_SENSOR
   SUB_BINARY_SENSOR(actuator_error)
+  // ON while the drive is verifiably in its calm pause cycle, so an update can be started without a main-loop
+  // block ever delaying a bus answer.
+  SUB_BINARY_SENSOR(ota_ready)
 #endif
 #ifdef USE_HOERMANN_HCP_IDENTITY
   // The motor is asked for these only when one of them is configured.
@@ -68,8 +89,57 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
 #endif
 
  public:
+  void setup() override;
   void update() override;
+  void loop() override;
   void dump_config() override;
+  /** Announces the pause and waits for the controller to take it, so every restart path logs out first.
+   *
+   * Deliberate restarts (the restart button, a restart action, an update) all run this before the reset. The
+   * answer that announces the pause goes out on the controller's next poll, which the main loop would no longer
+   * run, so this drives the bus itself until the acknowledgement arrives or the grace window ends.
+   *
+   * Runs from the safe shutdown hook, before any component is torn down, because a log or a bus answer emitted
+   * from on_shutdown() itself no longer reaches the network before the reset.
+   */
+  void on_safe_shutdown() override;
+  void on_shutdown() override;
+#ifdef USE_OTA_STATE_LISTENER
+  /// Announces the pause when an update starts, before its flash writes begin.
+  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *component) override;
+#endif
+  /// The bus this device answers on, so the shutdown wait can keep it running.
+  void set_hub(modbus::ModbusServerHub *hub) { this->hub_ = hub; }
+
+  /** Tells the bus controller this accessory is about to go quiet (the protocol's controlled shutdown).
+   *
+   * The controller learned this accessory during its bus scan, so a restart that simply stops answering leaves it
+   * with a bound accessory that went silent — the same state a failed one would be in. This makes the absence
+   * deliberate instead: the controller takes the announcement, answers with the address it is releasing, and keeps
+   * polling that address periodically while the channel stays bound, so nothing has to be re-learned afterwards.
+   * While the pause stands, the status poll is answered with the pause code and this accessory's address instead
+   * of the state.
+   *
+   * A restart never pays for the pause: it resets before an ordinary answer is due. Clearing a pause that never
+   * ended in a restart does cost one rejected answer, because the controller expects the pause answer until an
+   * ordinary one arrives.
+   *
+   * Returns false when nobody is listening, where there is nothing to announce.
+   */
+  bool announce_pause();
+
+  /** Prepares an update so it can be started without ever delaying a bus answer (the two-step update).
+   *
+   * Announces the pause, drives the bus until the controller acknowledges it, and then keeps driving until no
+   * poll has arrived for pause_calm_ms_ — the controller has left its fast polling cadence for its calm cycle,
+   * in which an update's main-loop blocks cost no answer. Only then returns true, and ota_ready says the same,
+   * so the upload can be started inside the calm window. On any failure the pause is cleared again: an
+   * unacknowledged or un-calmed pause achieved nothing and must not mute the accessory until its lapse timer.
+   *
+   * Bounded by the same shared deadline as every other wait path (pause_wait_ms_ from the announcement), WDT-fed,
+   * with the bus serviced throughout, so no poll goes unanswered while this runs.
+   */
+  bool prepare_ota();
 
   // Registered by child entities to be notified when the door state changes.
   template<typename F> void add_on_state_callback(F &&callback) {
@@ -110,9 +180,16 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
 
  protected:
   void record_response_();
+  // Every 0x17 write half is a poll (broadcasts never reach it): tracks the cadence the calm-cycle check relies on.
+  void note_poll_();
+  // Lifts the pause together with the timer that would end it, so nothing fires for a pause that no longer stands.
+  void clear_pause_();
   bool command_door_(const HoermannHcpCommand &command);
   // Returns false when the bus controller has not fetched the previous command yet.
   bool queue_command_(const HoermannHcpCommand &command);
+  // True when the command cannot be taken because the pause stands, having said why: a command fetched now could
+  // only be presented after the restart, to a door that has moved on.
+  bool refuse_while_pausing_(const HoermannHcpCommand &command);
   void drop_command_();
   void clear_light_request_();
   void push_command_registers_(modbus::RegisterValues &registers);
@@ -136,10 +213,31 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
   // Takes a value the motor hands over as a payload transfer. Returns the counter to acknowledge it with, kept or
   // not, or NO_TRANSFER_ANSWER when the frame was something else.
   uint8_t take_identity_transfer_(const modbus::RegisterValues &registers);
-  // Acknowledges the transfer taken by the write half of the same frame.
-  void push_transfer_answer_(modbus::RegisterValues &registers, uint16_t number_of_registers);
   // Runs from update(), outside the bus callbacks.
   void publish_identity_();
+#endif
+  // Acknowledges the transfer taken by the write half of the same frame. Serves the identity exchange and the
+  // pause announcement alike.
+  void push_transfer_answer_(modbus::RegisterValues &registers, uint16_t number_of_registers);
+  // Takes the controller's answer to a pause announcement, and arms the reply owed on the read half.
+  void take_pause_transfer_(const modbus::RegisterValues &registers);
+  // One pass of the bus, so the controller's next poll is answered.
+  virtual void service_bus_();
+  // Drives the bus until the controller takes the pause announcement or the shared deadline (set at announce
+  // time) passes, so the answer goes out before the main loop stops (restart) or blocks (OTA upload). Returns
+  // true when the controller acknowledged the pause; a no-op returning the current state when no pause stands,
+  // it is already taken, or the deadline has already passed.
+  bool wait_for_pause_ack_();
+  // Drives the bus until no poll has arrived for pause_calm_ms_ — the controller has left its fast polling
+  // cadence for its calm cycle, so a main-loop block no longer costs an answer — or the shared deadline passes.
+  // The quiet check runs first, so a drive that has been quiet since long before this call verifies at once.
+  // Precondition: a pause stands and is acknowledged (every caller comes from a successful wait_for_pause_ack_()).
+  // Returns true only when the drive is verifiably quiet; latches calm_verified_ and publishes ota_ready.
+  bool wait_for_calm_();
+#ifdef USE_BINARY_SENSOR
+  // Publishes ota_ready from the pause state: ON only while the pause stands, is acknowledged and the drive is
+  // verifiably calm.
+  void publish_ota_ready_();
 #endif
 
   void set_valid_(bool valid);
@@ -203,13 +301,38 @@ class HoermannHcp : public PollingComponent, public modbus::ModbusServerDevice {
   // Only the read half right after a 0x17 write carries a command, so a second read without a new write does not.
   bool status_poll_pending_{false};
 
+  // Counter and code of a transfer the read half still owes an answer to, whoever asked for it.
+  uint8_t transfer_answer_counter_{NO_TRANSFER_ANSWER};
+  uint8_t transfer_answer_code_{TRANSFER_ACK};
+  // Sub code of the last 0x17 write half (high byte of its second register), for the read half's answer code.
+  uint8_t write_sub_code_{0};
+  // The announcement that this accessory is going quiet.
+  bool pausing_{false};
+  bool pause_confirmed_{false};
+  // Latched result of wait_for_calm_(): the drive has left its fast polling cadence for its calm cycle. Cleared
+  // by any serviced poll (the drive resumed), by clear_pause_() and by a new announcement.
+  bool calm_verified_{false};
+  // How long the pause stands before normal answering resumes, so a restart that never comes cannot leave the
+  // accessory mute for good. Covers an update transfer and then some, and runs as PAUSE_LAPSE_ID's timer.
+  uint32_t pause_hold_ms_{600000};
+  // How long from the announcement the controller has to take the pause. The protocol's reference allows ~3 s.
+  uint32_t pause_wait_ms_{PAUSE_WAIT_MS};
+  // Absolute deadline for the acknowledgement, set once when the pause is announced. Every wait path runs
+  // against this same deadline, so an OTA-begin wait and the shutdown wait together never exceed
+  // pause_wait_ms_ — a second wait after the deadline has passed returns at once.
+  uint32_t pause_wait_deadline_{0};
+  // Quiet window that proves the drive left its fast polling cadence for its calm cycle.
+  uint32_t pause_calm_ms_{1000};
+  // Last serviced poll (the 0x17 write half), excluding broadcasts, which continue through the calm cycle.
+  uint32_t last_poll_at_{0};
+  modbus::ModbusServerHub *hub_{nullptr};
+
 #ifdef USE_HOERMANN_HCP_IDENTITY
   uint32_t identity_asked_at_{0};
   IdentityPhase identity_phase_{IdentityPhase::IDENTITY_PHASE_IDLE};
   uint8_t identity_attempts_{0};
   // The request given up on, for update() to report.
   uint8_t identity_unanswered_{0};
-  uint8_t transfer_answer_counter_{NO_TRANSFER_ANSWER};
   // Length of an unreadable firmware version left in firmware_version_.
   uint8_t firmware_unreadable_len_{0};
   // A serial number arrived without text, for update() to log.
