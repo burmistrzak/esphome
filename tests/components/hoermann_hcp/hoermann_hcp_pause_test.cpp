@@ -358,7 +358,57 @@ TEST(HoermannHcpPause, EvidenceRingWrapsAndKeepsTheLongestPollGap) {
   door.on_write_registers(COMMAND_REG, make_registers({0x0300, 0x0000}));
   delay(80);
   door.on_write_registers(COMMAND_REG, make_registers({0x0300, 0x0000}));
-  EXPECT_EQ(door.evidence_().max_poll_gap_ms, 80u);
+  // The 80 ms delay shows up as the longest gap; the test clock also advances with real time, so check a
+  // range rather than an exact value.
+  EXPECT_GE(door.evidence_().max_poll_gap_ms, 80u);
+  EXPECT_LT(door.evidence_().max_poll_gap_ms, 500u);
+}
+
+// The dump of the previous boot's evidence is deferred to the first loop() with a connected API client:
+// setup-time log lines predate the client's reconnect after an OTA reboot and never reach it. Until the dump
+// runs, the buffer keeps the previous boot's sequence and new events are not recorded.
+TEST(HoermannHcpPause, EvidenceDumpWaitsForAConnectedClient) {
+  TestableHoermannHcp door;
+  door.set_address(0x2A);
+  door.evidence_() = OtaEvidence{};
+  connect_controller(door);
+  ASSERT_TRUE(door.announce_pause());  // records an event, so the next boot finds a preserved buffer
+
+  // The next boot defers the dump to an API client.
+  door.prepare_evidence_dump_(true);
+  const uint8_t count_before = door.evidence_().count;
+  ASSERT_GE(count_before, 1u);
+  door.evidence_event_(EvidenceCode::EVIDENCE_CODE_PAUSE_CLEARED, 0);
+  EXPECT_EQ(door.evidence_().count, count_before);  // recording is paused while the dump is pending
+
+  // No client yet: nothing is dumped or reset.
+  door.service_evidence_dump_(millis(), false);
+  EXPECT_EQ(door.evidence_().count, count_before);
+
+  // A connected client triggers the dump: the buffer is reset for the new boot and recording resumes.
+  door.service_evidence_dump_(millis(), true);
+  EXPECT_EQ(door.evidence_().count, 0u);
+  EXPECT_EQ(door.evidence_().boot_count, 2u);
+  door.evidence_event_(EvidenceCode::EVIDENCE_CODE_PAUSE_CLEARED, 0);
+  EXPECT_EQ(door.evidence_().count, 1u);
+}
+
+// With no client ever connecting, the fallback timeout bounds the wait: the dump runs anyway so the buffer is
+// reset and recording resumes.
+TEST(HoermannHcpPause, EvidenceDumpFallbackFiresWithoutAnyClient) {
+  TestableHoermannHcp door;
+  door.set_address(0x2A);
+  door.evidence_() = OtaEvidence{};
+  connect_controller(door);
+  ASSERT_TRUE(door.announce_pause());
+  door.prepare_evidence_dump_(true);
+  const uint8_t count_before = door.evidence_().count;
+  ASSERT_GE(count_before, 1u);
+
+  door.service_evidence_dump_(millis() + 60000, false);  // before the fallback: no dump
+  EXPECT_EQ(door.evidence_().count, count_before);
+  door.service_evidence_dump_(millis() + 120000, false);  // at the fallback: dump and reset
+  EXPECT_EQ(door.evidence_().count, 0u);
 }
 
 #ifdef USE_OTA_STATE_LISTENER

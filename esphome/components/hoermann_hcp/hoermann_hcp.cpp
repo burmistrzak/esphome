@@ -12,6 +12,9 @@
 #ifdef USE_ESP32
 #include "esp_attr.h"
 #endif
+#ifdef USE_API
+#include "esphome/components/api/api_server.h"
+#endif
 
 namespace esphome::hoermann_hcp {
 
@@ -25,6 +28,25 @@ static RTC_DATA_ATTR OtaEvidence evidence_buffer{};
 #else
 static OtaEvidence evidence_buffer{};
 #endif
+
+// Starts a fresh evidence buffer for a boot; the magic marks it as preserved across the next reset.
+static void reset_evidence_buffer(OtaEvidence &ev, uint32_t boot_count) {
+  ev = OtaEvidence{};
+  ev.magic = OtaEvidence::MAGIC;
+  ev.boot_count = boot_count;
+}
+
+// The dump of the previous boot's evidence is deferred to the first loop() with a connected API client when
+// an API is configured: log lines emitted in setup() predate the client's reconnect after an OTA reboot and
+// never reach it (confirmed on the wire across 7 runs). Without an API there is no client to wait for, and
+// the dump happens in setup() instead.
+#ifdef USE_API
+static constexpr bool EVIDENCE_DUMP_DEFERRED_TO_API = true;
+#else
+static constexpr bool EVIDENCE_DUMP_DEFERRED_TO_API = false;
+#endif
+// Bounds how long recording is paused while a dump is pending and no client ever connects.
+static constexpr uint32_t EVIDENCE_DUMP_FALLBACK_MS = 120000;
 
 OtaEvidence &HoermannHcp::evidence_() { return evidence_buffer; }
 
@@ -114,9 +136,14 @@ static constexpr uint8_t TRANSFER_SUB_PAUSE_ACK = 0x19;
 static constexpr uint8_t ANSWER_REQUEST = 0x22;
 static constexpr uint8_t REQUEST_SERIAL = 0x05;
 static constexpr uint8_t REQUEST_FIRMWARE = 0x06;
-// Each request goes out in one answer, up to this many times, this far apart.
-static constexpr uint8_t IDENTITY_MAX_ATTEMPTS = 3;
-static constexpr uint32_t IDENTITY_RETRY_MS = 30000;
+// Cadence per request class, as documented (protocol guide §10, kv31 §14/§15): the serial number is polled
+// slowly and briefly — one request was enough in every capture — while the firmware version is polled fast
+// and briefly, the Air's 6 × 250 ms pattern. A silent serial phase must not hold the version request behind
+// 30 s retries: the version is given up on after ~1.5 s instead of up to 90 s.
+static constexpr uint8_t IDENTITY_SERIAL_MAX_ATTEMPTS = 3;
+static constexpr uint32_t IDENTITY_SERIAL_RETRY_MS = 30000;
+static constexpr uint8_t IDENTITY_VERSION_MAX_ATTEMPTS = 6;
+static constexpr uint32_t IDENTITY_VERSION_RETRY_MS = 250;
 // The value comes back as a payload transfer: the sub code sits in the high byte of the second command register and
 // the payload starts at the third.
 static constexpr uint8_t TRANSFER_SUB_SERIAL = 0x0C;
@@ -160,9 +187,7 @@ static void log_identity_value(text_sensor::TextSensor *sensor) {
 #endif
 
 void HoermannHcp::setup() {
-  // The update reboot preserves the evidence buffer, so the previous boot's sequence is dumped now, while the
-  // log still reaches every client that reconnects after the reboot.
-  this->dump_and_reset_evidence_();
+  this->prepare_evidence_dump_(EVIDENCE_DUMP_DEFERRED_TO_API);
 #ifdef USE_BINARY_SENSOR
   this->publish_ota_ready_();
 #endif
@@ -209,6 +234,10 @@ void HoermannHcp::on_ota_global_state(ota::OTAState state, float progress, uint8
 
 void HoermannHcp::loop() {
   const uint32_t now = App.get_loop_component_start_time();
+#ifdef USE_API
+  // Deferred evidence dump: fires on the first pass with a connected client, or at the fallback timeout.
+  this->service_evidence_dump_(now, api::global_api_server != nullptr && api::global_api_server->is_connected());
+#endif
   // Runs after the hub services pending frames, so the timeout sees them.
   if (this->valid_ && now - this->last_response_ > this->connection_timeout_ms_)
     this->set_valid_(false);
@@ -457,14 +486,11 @@ static const LogString *evidence_code_name(EvidenceCode code) {
   return LOG_STR("unknown");
 }
 
-// Starts a fresh evidence buffer for a boot; the magic marks it as preserved across the next reset.
-static void reset_evidence_buffer(OtaEvidence &ev, uint32_t boot_count) {
-  ev = OtaEvidence{};
-  ev.magic = OtaEvidence::MAGIC;
-  ev.boot_count = boot_count;
-}
-
 void HoermannHcp::evidence_event_(EvidenceCode code, uint8_t aux) {
+  // While a dump is pending the buffer still holds the previous boot's sequence; recording resumes once the
+  // dump has run and reset it (bounded by the fallback timeout in loop()).
+  if (this->evidence_dump_pending_)
+    return;
   OtaEvidence &ev = evidence_buffer;
   if (ev.magic != OtaEvidence::MAGIC) {
     // No valid buffer (first boot, or a power cut cleared RTC memory): start one for this boot.
@@ -478,6 +504,35 @@ void HoermannHcp::evidence_event_(EvidenceCode code, uint8_t aux) {
   ev.head = (ev.head + 1) % OtaEvidence::CAPACITY;
   if (ev.count < OtaEvidence::CAPACITY)
     ev.count++;
+}
+
+// Decides at setup() whether the previous boot's evidence is waiting for a dump. When the dump is deferred to
+// an API client, the buffer keeps the previous boot's sequence until then and new events are not recorded (see
+// evidence_event_()); without a deferral the dump happens right here.
+void HoermannHcp::prepare_evidence_dump_(bool defer_to_api_client) {
+  this->evidence_dump_pending_ = evidence_buffer.magic == OtaEvidence::MAGIC &&
+                                 (evidence_buffer.count != 0 || evidence_buffer.max_poll_gap_ms != 0);
+  if (this->evidence_dump_pending_) {
+    this->evidence_pending_since_ = millis();
+    if (!defer_to_api_client) {
+      this->dump_and_reset_evidence_();
+      this->evidence_dump_pending_ = false;
+    }
+    return;
+  }
+  reset_evidence_buffer(evidence_buffer,
+                        evidence_buffer.magic == OtaEvidence::MAGIC ? evidence_buffer.boot_count + 1 : 1);
+}
+
+// Dumps a pending evidence buffer once an API client is connected (its log subscription receives the lines
+// live) or the fallback timeout has passed, then resets the buffer for this boot and resumes recording.
+void HoermannHcp::service_evidence_dump_(uint32_t now, bool api_connected) {
+  if (!this->evidence_dump_pending_)
+    return;
+  if (!api_connected && now - this->evidence_pending_since_ < EVIDENCE_DUMP_FALLBACK_MS)
+    return;
+  this->dump_and_reset_evidence_();
+  this->evidence_dump_pending_ = false;
 }
 
 void HoermannHcp::dump_and_reset_evidence_() {
@@ -749,10 +804,14 @@ bool HoermannHcp::take_identity_request_() {
   const uint8_t request = this->identity_request_();
   if (request == 0)
     return false;
+  // The attempt counter is reset when the phase changes, so each class draws its own cadence.
+  const bool serial = request == REQUEST_SERIAL;
+  const uint8_t max_attempts = serial ? IDENTITY_SERIAL_MAX_ATTEMPTS : IDENTITY_VERSION_MAX_ATTEMPTS;
+  const uint32_t retry_ms = serial ? IDENTITY_SERIAL_RETRY_MS : IDENTITY_VERSION_RETRY_MS;
   const uint32_t now = millis();
-  if (this->identity_attempts_ != 0 && now - this->identity_asked_at_ <= IDENTITY_RETRY_MS)
+  if (this->identity_attempts_ != 0 && now - this->identity_asked_at_ <= retry_ms)
     return false;
-  if (this->identity_attempts_ >= IDENTITY_MAX_ATTEMPTS) {
+  if (this->identity_attempts_ >= max_attempts) {
     this->identity_unanswered_ = request;
     if (request == REQUEST_SERIAL) {
       // Still ask for the firmware version, and drop a leftover first half.

@@ -122,8 +122,9 @@ TEST(HoermannHcpTextSensorTest, SerialNumberIsAskedForAfterOneOrdinaryAnswer) {
   EXPECT_EQ(status_poll(door)[1], 0x0322);
 }
 
-// Three attempts at the serial number, then the firmware version is asked for anyway, three times as well.
-TEST(HoermannHcpTextSensorTest, GivesUpAfterThreeAttemptsEach) {
+// The serial number is asked for three times, 30 s apart, then the firmware version six times, 250 ms apart —
+// the documented cadences: a silent serial phase must not hold the version request behind 30 s retries.
+TEST(HoermannHcpTextSensorTest, GivesUpAfterTheDocumentedAttemptsEach) {
   IdentityFixture fixture;
   auto &door = fixture.door;
   status_poll(door);
@@ -134,11 +135,11 @@ TEST(HoermannHcpTextSensorTest, GivesUpAfterThreeAttemptsEach) {
     door.identity_asked_at_ -= 31000;
   }
   EXPECT_EQ(status_poll(door)[1], 0x0301);
-  for (int attempt = 0; attempt < 3; attempt++) {
+  for (int attempt = 0; attempt < 6; attempt++) {
     const RegisterValues response = status_poll(door);
     EXPECT_EQ(response[1], 0x0322);
     EXPECT_EQ(response[2], 0x0600);
-    door.identity_asked_at_ -= 31000;
+    door.identity_asked_at_ -= 300;
   }
   EXPECT_EQ(status_poll(door)[1], 0x0301);
   EXPECT_EQ(door.identity_request_(), 0);

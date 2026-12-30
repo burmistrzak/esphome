@@ -102,6 +102,9 @@ class TestableHoermannHcp : public HoermannHcp {
   using HoermannHcp::dump_and_reset_evidence_;
   using HoermannHcp::evidence_;
   using HoermannHcp::evidence_event_;
+  // The deferred-dump decision and service, driven directly so no API client is needed.
+  using HoermannHcp::prepare_evidence_dump_;
+  using HoermannHcp::service_evidence_dump_;
 };
 
 }  // namespace esphome::hoermann_hcp::testing

@@ -134,8 +134,10 @@ class HoermannHcp : public PollingComponent,
 #endif
 
  public:
-  // Dumps the previous boot's pause/OTA evidence, which the update reboot preserves in RTC memory, and registers
-  // the OTA state listener, so an update announces the pause before its flash writes begin.
+  // Prepares the evidence dump (deferred to the first loop() with a connected API client when an API is
+  // configured, because setup-time log lines predate the client's reconnect after an OTA reboot and never
+  // reach it), publishes the initial ota_ready state, and registers the OTA state listener, so an update
+  // announces the pause before its flash writes begin.
   void setup() override;
   void update() override;
   void loop() override;
@@ -292,6 +294,11 @@ class HoermannHcp : public PollingComponent,
   // dump_and_reset_evidence_() at the next boot.
   void evidence_event_(EvidenceCode code, uint8_t aux);
   void dump_and_reset_evidence_();
+  // Setup-time decision and loop-time service of the deferred evidence dump; separated so tests can drive
+  // them without an API client. The dump fires on the first loop() with a connected client, or at the
+  // fallback timeout, and recording is paused while it is pending.
+  void prepare_evidence_dump_(bool defer_to_api_client);
+  void service_evidence_dump_(uint32_t now, bool api_connected);
 
   void set_valid_(bool valid);
   void set_door_state_(DoorState state);
@@ -363,6 +370,9 @@ class HoermannHcp : public PollingComponent,
   // Latched result of wait_for_calm_(): the drive has left its fast polling cadence for its calm cycle. Cleared
   // by any serviced poll (the drive resumed), by clear_pause_() and by a new announcement.
   bool calm_verified_{false};
+  // Set at setup() when the preserved buffer holds a previous boot's sequence and its dump is deferred to an
+  // API client; cleared once the dump has run. While set, evidence_event_() records nothing.
+  bool evidence_dump_pending_{false};
   // How long the pause stands before normal answering resumes, so a restart that never comes cannot leave the
   // accessory mute for good. Covers an update transfer and then some, and runs as PAUSE_LAPSE_ID's timer.
   uint32_t pause_hold_ms_{600000};
@@ -377,6 +387,8 @@ class HoermannHcp : public PollingComponent,
   uint32_t pause_calm_ms_{1000};
   // Last serviced poll (the 0x17 write half), excluding broadcasts, which continue through the calm cycle.
   uint32_t last_poll_at_{0};
+  // When the pending evidence dump was armed at setup(), for the no-client fallback timeout in loop().
+  uint32_t evidence_pending_since_{0};
   modbus::ModbusServerHub *hub_{nullptr};
   // The shared evidence buffer (file-static in the .cpp, RTC memory on ESP32), reachable so tests can inspect it.
   static OtaEvidence &evidence_();
