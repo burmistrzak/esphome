@@ -18,6 +18,34 @@ TEST(HoermannHcpReadWrite, TeachFrameNaksTheCommand) {
   EXPECT_EQ(response[1], 0x04FE);  // transfer command, NAKed
 }
 
+// A pause-acknowledgement poll (command 0x04, sub-code 0x19, read 2) is acknowledged even outside a pause: the
+// documented transfer sub-codes are never NAKed (protocol guide §13 item 11; the Air answers them 0x04FD
+// unconditionally). This is the post-reboot case — pausing_ is RAM state and does not survive a reset, which is
+// how the Dec 28 captures produced NAKs for the drive's 04/19 re-polls.
+TEST(HoermannHcpReadWrite, PauseAckPollIsAckedOutsideAPause) {
+  HoermannHcp door;
+  // The drive's 04/19 poll: counter 0x03, command 0x04, sub-code 0x19 naming address 0x2A in registers 1-2.
+  EXPECT_FALSE(door.on_write_registers(COMMAND_REG, make_registers({0x0304, 0x1900, 0x2A00})).has_value());
+  RegisterValues response;
+  auto status = door.on_read_holding_registers(STATE_REG, 2, response);
+  EXPECT_FALSE(status.has_value());
+  ASSERT_EQ(response.size(), 2u);
+  EXPECT_EQ(response[0], 0x0300);  // counter echoed
+  EXPECT_EQ(response[1], 0x04FD);  // acknowledged, not NAKed
+}
+
+// An unknown transfer sub-code is still refused outside a pause, like the boot teach frames.
+TEST(HoermannHcpReadWrite, UnknownTransferSubCodeIsRefusedOutsideAPause) {
+  HoermannHcp door;
+  EXPECT_FALSE(door.on_write_registers(COMMAND_REG, make_registers({0x0704, 0x9900})).has_value());
+  RegisterValues response;
+  auto status = door.on_read_holding_registers(STATE_REG, 2, response);
+  EXPECT_FALSE(status.has_value());
+  ASSERT_EQ(response.size(), 2u);
+  EXPECT_EQ(response[0], 0x0700);
+  EXPECT_EQ(response[1], 0x04FE);
+}
+
 // Any other empty command keeps the 0x04 code rather than being NAKed: only teach frames are refused, because a
 // routine poll answered with a NAK would be a change nothing backs.
 TEST(HoermannHcpReadWrite, EmptyPollKeepsTheStatusWord) {

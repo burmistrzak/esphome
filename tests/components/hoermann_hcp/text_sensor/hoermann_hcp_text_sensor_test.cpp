@@ -90,8 +90,10 @@ void run_identity_exchange(HoermannHcp &door) {
 
 }  // namespace
 
-// With no sensor configured, polls and transfers are answered exactly as before.
-TEST(HoermannHcpTextSensorTest, NothingChangesWithoutASensor) {
+// With no sensor configured, polls are answered as before, and a payload transfer is acknowledged in the
+// documented form — counter echoed with the half marker stripped, 0x04FD (protocol guide §13 item 11) — but
+// nothing is kept or shown without a sensor to publish to.
+TEST(HoermannHcpTextSensorTest, NothingIsKeptWithoutASensor) {
   HoermannHcp door;
   for (int poll = 0; poll < 2; poll++) {
     const RegisterValues response = status_poll(door);
@@ -99,8 +101,7 @@ TEST(HoermannHcpTextSensorTest, NothingChangesWithoutASensor) {
     EXPECT_EQ(response[1], 0x0301);
     EXPECT_EQ(response[2], 0x0000);
   }
-  // Answered as an ordinary 2-register read, not acknowledged.
-  EXPECT_THAT(transfer(door, FIRST_HALF | 0x05, SUB_SERIAL, SERIAL, 14), ::testing::ElementsAre(0x8500, 0x04FE));
+  EXPECT_THAT(transfer(door, FIRST_HALF | 0x05, SUB_SERIAL, SERIAL, 14), ::testing::ElementsAre(0x0500, 0x04FD));
 }
 
 // Like Hoermann's own bus accessory, the first status poll gets an ordinary answer and the next one carries the

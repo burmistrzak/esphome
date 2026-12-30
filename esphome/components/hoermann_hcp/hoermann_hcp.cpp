@@ -129,6 +129,20 @@ static constexpr uint32_t STOP_LOCK_MS = 500;
 static constexpr uint16_t RESPONSE_PAUSE = 0x0029;
 // The controller answers the announcement with a payload transfer carrying this sub code and the same address.
 static constexpr uint8_t TRANSFER_SUB_PAUSE_ACK = 0x19;
+// Payload transfer sub codes the drive sends for identity values. They are acknowledged per the documented
+// answer form even outside an identity exchange or a pause (protocol guide §13 item 11), so they are defined
+// unconditionally, not only with the identity exchange compiled in.
+static constexpr uint8_t TRANSFER_SUB_SERIAL = 0x0C;
+static constexpr uint8_t TRANSFER_SUB_FIRMWARE = 0x0D;
+
+// Answer code for a payload transfer, by sub code: the documented transfers — identity serial/firmware and the
+// pause acknowledgement — are acknowledged, everything else (including the boot teach frames, sub-code 0x00)
+// is refused. Protocol guide §13 item 11; the Air answers the same way, whether it keeps the payload or not.
+static constexpr uint8_t transfer_code_for_sub(uint8_t sub_code) {
+  return (sub_code == TRANSFER_SUB_SERIAL || sub_code == TRANSFER_SUB_FIRMWARE || sub_code == TRANSFER_SUB_PAUSE_ACK)
+             ? TRANSFER_ACK
+             : TRANSFER_NAK;
+}
 
 #ifdef USE_HOERMANN_HCP_IDENTITY
 // A status answer with this code in the low byte of its second register asks the bus controller for a value,
@@ -144,10 +158,7 @@ static constexpr uint8_t IDENTITY_SERIAL_MAX_ATTEMPTS = 3;
 static constexpr uint32_t IDENTITY_SERIAL_RETRY_MS = 30000;
 static constexpr uint8_t IDENTITY_VERSION_MAX_ATTEMPTS = 6;
 static constexpr uint32_t IDENTITY_VERSION_RETRY_MS = 250;
-// The value comes back as a payload transfer: the sub code sits in the high byte of the second command register and
-// the payload starts at the third.
-static constexpr uint8_t TRANSFER_SUB_SERIAL = 0x0C;
-static constexpr uint8_t TRANSFER_SUB_FIRMWARE = 0x0D;
+// The value comes back as a payload transfer: the payload starts at the third command register.
 static constexpr size_t TRANSFER_PAYLOAD_REG = 2;
 // Marks the first half of the serial number in the counter byte, and is not part of the count.
 static constexpr uint8_t COUNTER_FIRST_HALF = 0x80;
@@ -638,12 +649,17 @@ modbus::ResponseStatus HoermannHcp::on_read_holding_registers(uint16_t start_add
       break;
     case 2: {
       // The controller's boot teach frames land here: five 2-register transfers with command 0x04 and sub-code 0x00,
-      // counters 0 to 4. The reference NAKs all five, in the register order every answer uses: the counter in the
-      // first register, the polled command in the second's high byte and the answer code in its low byte (0x04FE).
-      // A 2-register poll without that command never occurs on the wire. It keeps the 0x04 code this component has
-      // always sent, which the drive accepts, since only a code of 0 is thrown away.
-      const uint16_t code = static_cast<uint8_t>(this->command_reg_value_) == TRANSFER_COMMAND ? 0x00FE : 0x0004;
-      registers.push_back(counter);
+      // counters 0 to 4, which the reference refuses. The documented transfer sub-codes (identity 0x0C/0x0D, pause
+      // acknowledgement 0x19) are acknowledged even outside a pause or identity exchange — protocol guide §13 item 11
+      // and the Air both answer them 0x04FD unconditionally, whether the payload is kept or not — with the half
+      // marker stripped from the echoed counter. This also covers the post-reboot case: pausing_ is RAM state and
+      // does not survive a reset, so the drive's 04/19 re-polls used to be NAKed here. A 2-register poll without
+      // the transfer command never occurs on the wire; it keeps the 0x04 code this component has always sent,
+      // which the drive accepts, since only a code of 0 is thrown away.
+      const bool transfer = static_cast<uint8_t>(this->command_reg_value_) == TRANSFER_COMMAND;
+      const uint16_t code = transfer ? transfer_code_for_sub(this->write_sub_code_) : 0x0004;
+      const bool ack = transfer && code == TRANSFER_ACK;
+      registers.push_back(ack ? static_cast<uint16_t>(counter & 0x7F00u) : counter);
       registers.push_back(static_cast<uint16_t>(code | command));
       break;
     }
@@ -681,6 +697,8 @@ modbus::ResponseStatus HoermannHcp::on_write_registers(uint16_t start_address,
     this->record_response_();
     this->note_poll_();
     this->command_reg_value_ = registers[0];
+    // Sub code of the write half (high byte of its second register), for the read half's transfer answer.
+    this->write_sub_code_ = registers.size() > 1 ? static_cast<uint8_t>(registers[1] >> 8) : 0;
     this->status_poll_pending_ = true;
 #ifdef USE_HOERMANN_HCP_IDENTITY
     this->transfer_answer_counter_ = this->take_identity_transfer_(registers);
@@ -837,7 +855,7 @@ uint8_t HoermannHcp::take_identity_transfer_(const modbus::RegisterValues &regis
     return NO_TRANSFER_ANSWER;
   // Acknowledged whether kept or not, as Hoermann's own bus accessory does. What was not kept is asked for again.
   const uint8_t answer = counter & ~COUNTER_FIRST_HALF;
-  this->transfer_answer_code_ = TRANSFER_ACK;
+  this->transfer_answer_code_ = transfer_code_for_sub(sub_code);
   // Only an answer to the request that went out is kept.
   const uint8_t request = sub_code == TRANSFER_SUB_SERIAL ? REQUEST_SERIAL : REQUEST_FIRMWARE;
   if (this->identity_attempts_ == 0 || this->identity_request_() != request)
@@ -945,7 +963,7 @@ void HoermannHcp::take_pause_transfer_(const modbus::RegisterValues &registers) 
   const bool is_pause_ack = static_cast<uint8_t>(registers[1] >> 8) == TRANSFER_SUB_PAUSE_ACK;
   // Answered either way: leaving a transfer open is worse than refusing one we did not understand.
   this->transfer_answer_counter_ = static_cast<uint8_t>(registers[0] >> 8);
-  this->transfer_answer_code_ = is_pause_ack ? TRANSFER_ACK : TRANSFER_NAK;
+  this->transfer_answer_code_ = transfer_code_for_sub(static_cast<uint8_t>(registers[1] >> 8));
 
   // The address the controller is answering for sits astride two registers: the low byte of the sub code
   // register and the high byte of the next.

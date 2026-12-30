@@ -364,6 +364,8 @@ class HoermannHcp : public PollingComponent,
   // Counter and code of a transfer the read half still owes an answer to, whoever asked for it.
   uint8_t transfer_answer_counter_{NO_TRANSFER_ANSWER};
   uint8_t transfer_answer_code_{TRANSFER_ACK};
+  // Sub code of the last 0x17 write half (high byte of its second register), for the read half's answer code.
+  uint8_t write_sub_code_{0};
   // The announcement that this accessory is going quiet.
   bool pausing_{false};
   bool pause_confirmed_{false};
